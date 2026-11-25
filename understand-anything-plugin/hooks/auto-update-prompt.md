@@ -14,7 +14,7 @@ Incrementally update the knowledge graph after a commit. Do not ask the user for
 
 2. Resolve `$PLUGIN_ROOT` from `$CLAUDE_PLUGIN_ROOT`, then `$DEVIN_PLUGIN_ROOT`, then the parent of the `hooks/` directory containing this prompt file (the path the hook told you to read — this covers Devin plugin installs, whose agent shell has no plugin-root variable), then `$HOME/.understand-anything-plugin`, validating that it contains `skills/understand/prepare-incremental.mjs`. If it cannot be found, report the error and **STOP** without changing metadata. Ensure core is built.
 3. Run `node "$PLUGIN_ROOT/skills/understand/recover-publication.mjs" "$PROJECT_ROOT"` before reading any baseline. A non-zero exit stops this invocation. Require `$UA_DIR/knowledge-graph.json` and `$UA_DIR/meta.json`. If either is missing, report that `/understand` must create a baseline and **STOP**.
-4. Read `analysisPolicy` from `$UA_DIR/fingerprints.json`. If the file or field is missing, or its value is not `raw-bytes-v2`, invoke `/understand --full` to rebuild the baseline and stop this incremental path. Otherwise read `gitCommitHash` from meta as `$LAST_COMMIT_HASH`; get `$HEAD_COMMIT` with `git rev-parse HEAD`. Read `analysis.status` from the graph. Even when commits match, continue through preparation for partial retries and Ruby resolver upgrades.
+4. Read `analysisPolicy` from `$UA_DIR/fingerprints.json`. If the file or field is missing, or its value is not `raw-bytes-v2`, invoke `/understand --full` to rebuild the baseline and stop this incremental path. Otherwise read `gitCommitHash` from meta as `$LAST_COMMIT_HASH`; get `$HEAD_COMMIT` with `git rev-parse HEAD`. Read `analysis.status` from the graph. Even when commits match, continue through preparation for partial retries, mode changes, resolver-version changes and missing dependency baselines.
 5. Ensure core is built, then run the bundled helper with parameterized arguments:
 
    ```bash
@@ -23,7 +23,7 @@ Incrementally update the knowledge graph after a commit. Do not ask the user for
      "$LAST_COMMIT_HASH"
    ```
 
-   The helper is authoritative for `git diff --name-status -z`, renames, spaces, POSIX normalization, the current scan/ignore rules, structural fingerprints, generated artifacts, and refresh/pruning of explicit imports and typed dependencies. Preserve `dependencyMap`, `dependencyDiagnostics`, and `dependencyResolverVersion` in its scan result. A resolver-version upgrade or Ruby context change can require `PARTIAL_UPDATE` with no analyzer files; still run merge to recover refreshed facts. Do not recreate or post-filter its decisions.
+   The helper is authoritative for `git diff --name-status -z`, renames, spaces, POSIX normalization, the current scan/ignore rules, structural fingerprints, generated artifacts, and refresh/pruning of explicit imports and typed dependencies. Preserve `rubyMixinResolution`, `dependencyMap`, `dependencyDiagnostics`, and `dependencyResolverVersion` in its scan result. A resolver-version upgrade or Ruby context change can require `PARTIAL_UPDATE` with no analyzer files; still run merge to recover refreshed facts. Do not recreate or post-filter its decisions.
 6. Read `$UA_DIR/intermediate/incremental-plan.json`.
 
    | Action | Required behavior |
