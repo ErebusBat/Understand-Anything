@@ -929,10 +929,10 @@ describe("registerAllParsers", () => {
     expect(registry.analyzeFile(`${name}.json`, '{"openapi":"3.1.0","paths":{}}')?.sections?.map(s => s.name)).toEqual(["openapi", "paths"]);
   });
 
-  it("registers all 12 parsers with a PluginRegistry", async () => {
+  it("registers all 13 parsers with a PluginRegistry", async () => {
     const registry = new PluginRegistry();
     await registerAllParsers(registry);
-    expect(registry.getPlugins()).toHaveLength(12);
+    expect(registry.getPlugins()).toHaveLength(13);
     expect(registry.getSupportedLanguages()).toContain("markdown");
     expect(registry.getSupportedLanguages()).toContain("yaml");
     expect(registry.getSupportedLanguages()).toContain("json");

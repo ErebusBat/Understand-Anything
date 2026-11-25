@@ -9,6 +9,7 @@ export { GraphQLParser } from "./graphql-parser.js";
 export { ProtobufParser } from "./protobuf-parser.js";
 export { TerraformParser } from "./terraform-parser.js";
 export { MakefileParser } from "./makefile-parser.js";
+export { CoffeeScriptParser } from "./coffeescript-parser.js";
 export { ShellParser } from "./shell-parser.js";
 export { initializeBlockGrammars } from "./block-grammars.js";
 
@@ -24,6 +25,7 @@ import { GraphQLParser } from "./graphql-parser.js";
 import { ProtobufParser } from "./protobuf-parser.js";
 import { TerraformParser } from "./terraform-parser.js";
 import { MakefileParser } from "./makefile-parser.js";
+import { CoffeeScriptParser } from "./coffeescript-parser.js";
 import { ShellParser } from "./shell-parser.js";
 import { initializeBlockGrammars } from "./block-grammars.js";
 
@@ -44,4 +46,5 @@ export async function registerAllParsers(registry: PluginRegistry): Promise<void
   registry.register(new TerraformParser());
   registry.register(new MakefileParser());
   registry.register(new ShellParser());
+  registry.register(new CoffeeScriptParser());
 }

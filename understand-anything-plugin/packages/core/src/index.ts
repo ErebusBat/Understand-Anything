@@ -120,6 +120,7 @@ export {
   MakefileParser,
   ShellParser,
   initializeBlockGrammars,
+  CoffeeScriptParser,
   registerAllParsers,
 } from "./plugins/parsers/index.js";
 export {

@@ -50,6 +50,7 @@
     "@understand-anything/tree-sitter-dart-wasm": "workspace:*",
     "@understand-anything/tree-sitter-ruby-wasm": "workspace:*",
     "@understand-anything/tree-sitter-swift-wasm": "workspace:*",
+    "coffeescript": "1.12.7",
     "graphql": "^16.12.0",
     "ignore": "^7.0.5",
     "jsonc-parser": "^3.3.1",
