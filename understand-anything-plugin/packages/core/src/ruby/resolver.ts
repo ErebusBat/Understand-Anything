@@ -1024,13 +1024,32 @@ export class RubyDependencyResolver {
     return endpoint && this.uniqueModelAt(endpoint) && resolve(outerName, ref, reflection.path) === endpoint ? endpoint : null;
   }
 
-  private grapeEndpoint(name: string, path?: string): boolean {
+  private grapeEndpoint(name: string): Declaration | null {
     const declarations = this.declarations.get(name);
-    if (declarations?.length !== 1 || this.blockedPrefix(name)) return false;
+    if (declarations?.length !== 1 || this.blockedPrefix(name)) return null;
     const endpoint = declarations[0];
-    return (!path || endpoint.path === path) && !!this.bindings.get(name)?.has(endpoint.path) && endpoint.kind === "class" && !!endpoint.superclass
-      && this.lexicalName(endpoint.superclass, endpoint.nesting) === "Grape::API"
-      && !this.declarations.has("Grape::API") && !this.blockedPrefix("Grape::API");
+    if (endpoint.conditional || endpoint.kind !== "class" || !endpoint.superclass
+      || this.lexicalName(endpoint.superclass, endpoint.nesting) !== "Grape::API"
+      || this.declarations.has("Grape::API") || this.blockedPrefix("Grape::API")) return null;
+    if (this.bindings.get(name)?.has(endpoint.path)) return endpoint;
+    // Classic Rails can load API::Users from api/users.rb without an acronym
+    // rule. Corroborate that spelling only at a mount of a declared endpoint.
+    if (this.mixinResolution !== "pragmatic") return null;
+    const feature = this.configuration.inflections.underscore(name);
+    const spelling = this.configuration.inflections.camelize(feature, true);
+    if (spelling === name || spelling?.toLowerCase() !== name.toLowerCase()) return null;
+    const candidates = new Set(this.configuration.roots.map(root => root.path + "/" + feature + ".rb")
+      .filter(path => this.sources.has(path)));
+    return candidates.size === 1 && candidates.has(endpoint.path) ? endpoint : null;
+  }
+
+  resolveInferredGrapeMount(reference: string, options: RubyResolveOptions): ConstantMatch | null {
+    if (this.inferenceBlocked || this.mixinResolution !== "pragmatic") return null;
+    const name = reference.replace(/^::/, "");
+    const endpoint = this.grapeEndpoint(name);
+    if (!endpoint || this.bindings.has(name)) return null;
+    const match = this.exact(name, options, endpoint);
+    return match && {...match, resolution: "inferred"};
   }
 
   /** Resolve receiver independently of selector. Missing direct declarations never
@@ -1060,10 +1079,12 @@ export class RubyDependencyResolver {
     for (const ref of this.facts.get(path)?.references ?? []) {
       if (ref.kind === "route" || ref.kind === "grape_helper") {
         const name = this.lexicalName(ref.reference, ref.nesting, this.consumerDeclarations.get(path));
-        const corroborated = ref.owner && this.grapeEndpoint(ref.owner, path) && (ref.kind === "route"
+        const corroborated = ref.owner && this.grapeEndpoint(ref.owner)?.path === path && (ref.kind === "route"
           ? this.grapeEndpoint(name) : this.declarations.get(name)?.every(d => d.kind === "module"));
         const match = this.lookupConstant(ref.reference, {path, line: ref.line, nesting: ref.nesting,
-          valueRead: true, macroTarget: corroborated ? "grape" : undefined}, this.mixinResolution);
+          valueRead: true, macroTarget: corroborated ? "grape" : undefined}, this.mixinResolution)
+          ?? (corroborated && ref.kind === "route" && ref.reference.startsWith("::")
+            ? this.resolveInferredGrapeMount(ref.reference, {path, line: ref.line}) : null);
         if (!match || match.target === path) continue;
         if (corroborated) found.push({...match, kind: ref.kind, type: ref.kind === "route" ? "routes" : "depends_on",
           reference: (ref.kind === "route" ? "mount " : "helpers ") + ref.reference, line: ref.line});

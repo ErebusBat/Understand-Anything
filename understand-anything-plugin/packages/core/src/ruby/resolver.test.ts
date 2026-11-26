@@ -112,6 +112,33 @@ describe("bounded Rails dependency resolver", () => {
     expect(targets(strict, "app/api/v1/root.rb", "grape_helper")).toEqual([]);
   });
 
+  it("corroborates absolute Grape mounts with differently cased acronym declarations", () => {
+    const source = "lib/api/api.rb", target = "lib/api/votes.rb";
+    const routes = "Rails.application.routes.draw { mount API::API => '/' }";
+    const files = {
+      "config/application.rb": "class Application < Rails::Application; config.eager_load_paths << 'lib'; end",
+      [source]: "module API; class API < Grape::API; mount ::API::Votes; end; end",
+      [target]: "module API; class Votes < Grape::API; end; end",
+      "config/routes.rb": routes,
+    };
+    const {resolver, root, inventory} = setup(files);
+    expect(resolver.getDependencies(source)).toContainEqual({target, type: "routes", kind: "route",
+      reference: "mount ::API::Votes", line: 1, resolution: "inferred"});
+    expect(extractRailsRouteDependencies({path: "config/routes.rb", source: routes, plugin, resolver}).dependencies)
+      .toContainEqual(expect.objectContaining({target: source, kind: "route", resolution: "inferred"}));
+    expect(resolver.resolveConstant("::API::Votes")).toBeNull();
+    const strict = createRubyDependencyResolver({projectRoot: root, files: inventory, plugin, mixinResolution: "strict"});
+    expect(targets(strict, source, "route")).toEqual([]);
+    const conflicts: Record<string, string>[] = [
+      {"app/models/api/votes.rb": "module Api; class Votes; end; end"},
+      {"config/initializers/alias.rb": "API = Other"},
+      {"config/initializers/duplicate.rb": "module API; class Votes < Grape::API; end; end"},
+      {"lib/api/votes.rb": "class API::Votes < Other; end"},
+      {"lib/api/api.rb": "module API; class API < Grape::API; mount API::Votes; end; end"},
+    ];
+    for (const additions of conflicts) expect(targets(setup({...files, ...additions}).resolver, source, "route")).toEqual([]);
+  });
+
   it("uses public module functions as evidence at Ruby receiver calls", () => {
     const {resolver} = setup({
       "app/services/formatter.rb": `module Formatter
@@ -340,11 +367,12 @@ describe("bounded Rails dependency resolver", () => {
     expect(resolver.getDependencies(controller)).toContainEqual(expect.objectContaining({target, kind: "include", resolution: "inferred"}));
     const strict = createRubyDependencyResolver({projectRoot: root, files: inventory, plugin, mixinResolution: "strict"});
     expect(targets(strict, controller, "include")).toEqual([]);
-    for (const additions of [
+    const conflicts: Record<string, string>[] = [
       {"app/services/active_support/concern.rb": "module ActiveSupport::Concern; end"},
       {"config/initializers/shadow.rb": "module Devise; class ConfirmationsController; AcceptsInvites = Other; end; end"},
       {"app/controllers/confirmations_controller.rb": "class ConfirmationsController < Devise::ConfirmationsController; include arbitrary; include AcceptsInvites; end"},
-    ]) expect(targets(setup({...files, ...additions} as Record<string, string>).resolver, controller, "include")).toEqual([]);
+    ];
+    for (const additions of conflicts) expect(targets(setup({...files, ...additions}).resolver, controller, "include")).toEqual([]);
   });
 
   it("only infers unique, qualified mixin modules without a known lexical or inherited shadow", () => {

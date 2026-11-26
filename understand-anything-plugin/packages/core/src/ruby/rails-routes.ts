@@ -7,6 +7,7 @@ interface RouteResolver {
   camelize(value: string): string | null;
   pluralize(value: string): string | null;
   resolveConstant(reference: string, options?: { path?: string; line?: number }): string | null;
+  resolveInferredGrapeMount?(reference: string, options: {path: string; line: number}): Pick<DependencyFact, "target" | "resolution"> | null;
   resolveRouteMount?(reference: string, options?: { path?: string; line?: number }): string | null;
 }
 
@@ -360,9 +361,15 @@ export function extractRailsRouteDependencies({ path, source, applicationSource,
         const {node, reference, guards} = site;
         const line = node.startPosition.row + 1;
         let target: string | null;
+        let resolution: DependencyFact["resolution"];
         if ("rackApp" in site) {
           target = resolver.resolveRouteMount ? resolver.resolveRouteMount(site.rackApp, {path, line})
             : resolver.resolveConstant(site.rackApp, {path, line});
+          if (!target) {
+            const grape = resolver.resolveInferredGrapeMount?.(site.rackApp, {path, line});
+            target = grape?.target ?? null;
+            resolution = grape?.resolution;
+          }
           if (!target) {
             diagnostics.push({path, line, code: "unresolved-route", message: `No unambiguous local mount target for ${site.rackApp}.`});
             return;
@@ -379,7 +386,7 @@ export function extractRailsRouteDependencies({ path, source, applicationSource,
             return;
           }
         }
-        dependencies.push({ target, type: "routes", kind: "route", reference: [reference, ...guards].join(" "), line });
+        dependencies.push({ target, type: "routes", kind: "route", reference: [reference, ...guards].join(" "), line, ...(resolution && {resolution}) });
       }, reject);
     }
   });
