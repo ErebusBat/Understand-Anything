@@ -1,4 +1,4 @@
-export const RUBY_DEPENDENCY_RESOLVER_VERSION = 10;
+export const RUBY_DEPENDENCY_RESOLVER_VERSION = 11;
 
 /** File-to-file evidence, kept separate from explicit require/import edges. */
 export interface DependencyFact {
