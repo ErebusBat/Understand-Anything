@@ -225,6 +225,33 @@ describe("bounded Rails dependency resolver", () => {
     expect(collision.resolveConstant("SVGStamp")).toBeNull();
   });
 
+  it.each([
+    ["", true],
+    ["config.load_defaults '5.2'", true],
+    ["config.load_defaults 6.0", false],
+    ["config.autoloader = :zeitwerk", false],
+    ["config.load_defaults '6.1'; config.autoloader = :classic", true],
+    ["config.autoloader = :zeitwerk; config.load_defaults 5.2", false],
+  ])("uses Rails 6 loader configuration for acronym declarations: %s", (settings, classic) => {
+    const {resolver} = setup({
+      Gemfile: "gem 'rails', '~> 6.1.0'",
+      "config/application.rb": `class App < Rails::Application; ${settings}; end`,
+      "app/services/pdf_cache.rb": "class PDFCache; end",
+    });
+    expect(resolver.inferenceBlocked).toBe(false);
+    expect(resolver.resolveConstant("PDFCache")).toBe(classic ? "app/services/pdf_cache.rb" : null);
+  });
+
+  it.each(["config.load_defaults ENV['VERSION']", "config.autoloader = :zeitwerk if enabled?"])(
+    "retains uncertainty when Rails 6 mode depends on runtime configuration: %s", settings => {
+      const {resolver} = setup({
+        Gemfile: "gem 'rails', '~> 6.0.3'",
+        "config/application.rb": `class App < Rails::Application; ${settings}; end`,
+      });
+      expect(resolver.inferenceBlocked).toBe(true);
+    },
+  );
+
   it("uses overlapping configured classic roots and preserves competing paths", () => {
     const {resolver} = setup({
       "Gemfile": "gem 'rails', '5.2.8'",
@@ -458,7 +485,7 @@ describe("bounded Rails dependency resolver", () => {
   });
 
   it.each([
-    "", "gem 'rails', '~> 6.0'", "gem 'rails', '>= 4.2'", "gem 'rails', rails_version",
+    "", "gem 'rails', '~> 7.0'", "gem 'rails', '>= 4.2'", "gem 'rails', rails_version",
     "gem 'rails', '~> 4.2' if enabled?", "gem 'rails', '5'\ngem 'rails', '7' if enabled?",
   ])("requires an unconditional classic Rails requirement for alternate roots: %s", manifest => {
     const {resolver} = setup({
