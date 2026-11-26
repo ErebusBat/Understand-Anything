@@ -34,6 +34,52 @@ function fixture(sources: Record<string, string>) {
 }
 
 describe("Ruby workspace contexts", () => {
+  it("links Rails migration discovery to numbered files in each application's registered directories", () => {
+    const registration = "config/initializers/migration_paths.rb";
+    const migration = "db/migrate/001_add_accounts.rb";
+    const extra = "db/after_release/003_backfill.engine.rb";
+    const files = {
+      "config/application.rb": "require 'active_record/railtie'\n" + application,
+      [migration]: "class AddAccounts < ActiveRecord::Migration[7.0]; end",
+      [extra]: "class Backfill < ActiveRecord::Migration; end",
+      "db/after_release/helper.rb": "", "db/other/002_old.rb": "",
+      [registration]: `unless ENV["SKIP_EXTRA"]
+        Rails.application.config.paths["db"].each do |directory|
+          path = Rails.root.join(directory, "after_release").to_s
+          Rails.application.config.paths["db/migrate"] << path
+        end
+      end`,
+    };
+    const resolver = fixture({...nested("one/", files), ...nested("two/", files)}).resolve();
+    const facts = (source: string) => resolver.getDependencies("one/" + source).filter(f => f.kind === "rails_migration");
+    expect(facts("config/application.rb")).toEqual([{target: "one/" + migration, type: "depends_on",
+      kind: "rails_migration", reference: "db/migrate", line: 1, resolution: "inferred"}]);
+    expect(facts(registration)).toEqual([{target: "one/" + extra, type: "depends_on",
+      kind: "rails_migration", reference: 'db/after_release unless ENV["SKIP_EXTRA"]', line: 4, resolution: "inferred"}]);
+    expect(facts(migration)).toEqual([]);
+  });
+
+  it("keeps helper files, dynamic directories and replaced migration paths out of inferred membership", () => {
+    const path = "config/application.rb", init = "config/initializers/paths.rb";
+    const load = (prefix: string, setup: string) => fixture({
+      [path]: prefix + application, [init]: setup, "db/migrate/001_create.rb": "",
+      "db/migrate/helper.rb": "", "db/extra/002_alter.rb": "",
+    }).resolve();
+    const migrations = (resolver: ReturnType<typeof load>, file = path) => resolver.getDependencies(file).filter(f => f.kind === "rails_migration");
+    expect(migrations(load("", ""))).toEqual([]);
+    const rails = "require 'rails/all'\n";
+    expect(migrations(load(rails, 'ActiveRecord::Migrator.migrations_paths = ["db/extra"]'))).toEqual([]);
+    expect(migrations(load(rails, 'ActiveRecord::Migrator.migrations_paths << ENV["DIR"]'), init)).toEqual([]);
+    const appends = fixture({
+      [path]: rails + "class App < Rails::Application; config.paths['db/migrate'] << 'db/extra'; end",
+      "db/extra/002_alter.rb": "",
+    }).resolve();
+    expect(migrations(appends).map(f => f.target)).toEqual(["db/extra/002_alter.rb"]);
+    expect(appends.contexts[0].blocked).toBe(false);
+    expect(migrations(load(rails, 'ActiveRecord::Migrator.migrations_paths << "db/extra"'), init).map(f => f.target))
+      .toEqual(["db/extra/002_alter.rb"]);
+  });
+
   it("follows literal draw calls through reachable mapper scopes within the owning application", () => {
     const files = {
       ...app,

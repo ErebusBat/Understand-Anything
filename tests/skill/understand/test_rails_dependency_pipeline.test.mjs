@@ -106,7 +106,8 @@ describe('Rails dependencies through extraction, batching and deterministic merg
     root = mkdtempSync(join(tmpdir(), 'ua-rails-pipeline-'));
     const sources = {
       Gemfile: 'source "https://rubygems.org"\ngem "rails"\n',
-      'config/application.rb': 'module Demo\n class Application < Rails::Application\n end\nend\n',
+      'config/application.rb': 'require "active_record/railtie"\nmodule Demo\n class Application < Rails::Application\n end\nend\n',
+      'db/migrate/001_add_partners.rb': 'class AddPartners < ActiveRecord::Migration; end',
       'app/models/application_record.rb': 'class ApplicationRecord < ActiveRecord::Base\nend\n',
       'app/models/partner.rb': 'class Partner < ApplicationRecord\n include Trackable\n belongs_to :person\n has_many :pictures, as: :imageable\n belongs_to :attachable, polymorphic: true\n has_many :events, through: :pictures\nend\n',
       'app/models/person.rb': 'class Person < ApplicationRecord\nend\n',
@@ -135,7 +136,7 @@ describe('Rails dependencies through extraction, batching and deterministic merg
     const extractionText = readFileSync(output, 'utf-8');
     const extraction = JSON.parse(extractionText);
     expect(extraction.failures).toEqual([]);
-    expect(extraction.dependencyResolverVersion).toBe(12);
+    expect(extraction.dependencyResolverVersion).toBe(13);
     expect(extraction.importMap['app/services/check.rb']).toEqual(['lib/explicit.rb']);
     expect(extraction.importMap['app/models/partner.rb']).toEqual([]);
     const facts = extraction.dependencyMap['app/models/partner.rb'];
@@ -175,6 +176,10 @@ describe('Rails dependencies through extraction, batching and deterministic merg
     run(python.command, [...python.prefix, join(scripts, 'merge-batch-graphs.py'), root]);
     const mergedText = readFileSync(join(intermediate, 'assembled-graph.json'), 'utf-8');
     const graph = JSON.parse(mergedText);
+    expect(graph.edges).toContainEqual(expect.objectContaining({
+      source: 'file:config/application.rb', target: 'file:db/migrate/001_add_partners.rb', type: 'depends_on',
+      dependencyEvidence: [expect.objectContaining({kind: 'rails_migration', line: 1, resolution: 'inferred'})],
+    }));
     for (const [source, dependencies] of Object.entries(extraction.dependencyMap)) {
       for (const fact of dependencies) {
         expect(graph.edges).toEqual(expect.arrayContaining([expect.objectContaining({ source: `file:${source}`, target: `file:${fact.target}`, type: fact.type })]));
