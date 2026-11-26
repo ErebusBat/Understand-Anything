@@ -25,6 +25,25 @@ function extract(sources, analysisPaths) {
 }
 
 describe('Ruby filesystem dependencies', () => {
+  it('resolves literal autoload declarations using evidenced load paths within their application', () => {
+    const result = extract({
+      'host/config/application.rb': 'class App < Rails::Application; end',
+      'host/tools/boot.rb': [
+        '$: << File.expand_path(File.dirname(__FILE__))',
+        'module Service', "autoload :Client, 'workers/client'", "autoload :Shared, 'shared'",
+        "other.autoload :Ignored, 'local'", "autoload :Computed, key", 'end',
+      ].join('\n'),
+      'host/tools/workers/client.rb': '', 'host/tools/local.rb': '',
+      'host/lib/shared.rb': '', 'host/tools/shared.rb': '',
+      'host/start.rb': "module Service; autoload :Shared, 'shared'; end",
+      'host/tools/shadow.rb': "def autoload(*args); end; autoload :Shared, 'shared'",
+      'host/tools/dynamic.rb': "$LOAD_PATH.unshift(ENV['LIB']); autoload :Shared, 'shared'",
+    }, ['host/tools/boot.rb', 'host/start.rb', 'host/tools/shadow.rb', 'host/tools/dynamic.rb']);
+    expect(result.importMap).toEqual({
+      'host/tools/boot.rb': ['host/tools/workers/client.rb'], 'host/start.rb': ['host/lib/shared.rb'],
+      'host/tools/shadow.rb': [], 'host/tools/dynamic.rb': [],
+    });
+  });
   it('resolves rooted require paths within the owning workspace application', () => {
     const sources = {
       'alpha/config/application.rb': "require File.expand_path('../boot', __FILE__)\nclass Application < Rails::Application; end",

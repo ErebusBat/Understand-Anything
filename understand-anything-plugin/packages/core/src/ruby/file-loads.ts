@@ -12,6 +12,12 @@ interface RubyImport {
   source: string;
 }
 
+interface RubyAutoload {
+  kind: "autoload";
+  source: string;
+  loadPaths: string[];
+}
+
 interface RubyGlob {
   kind: "require_glob" | "file_read";
   source: string;
@@ -32,6 +38,7 @@ function pathString(node: RubyAstNode): string | null {
  * so an escape cannot be clamped back onto an inventory entry. */
 function anchoredPath(node: RubyAstNode | null, ctx: PathContext): string | null {
   if (!node) return null;
+  if (node.type === "identifier" && node.text === "__dir__" && !ctx.shadows.has("__dir__")) return posix.dirname(ctx.file);
   if ((node.type === "file" || node.type === "identifier") && node.text === "__FILE__") return ctx.file;
   if (node.type === "binary" && node.childForFieldName("operator")?.text === "+") {
     const left = node.childForFieldName("left"), right = node.childForFieldName("right");
@@ -138,10 +145,12 @@ function fileGlob(loop: RubyAstNode, ctx: PathContext): RubyGlob | null {
   return uses === 1 ? {kind:"file_read", source, line:read.startPosition.row + 1} : null;
 }
 
-export function collectRubyFileLoads(root: RubyAstNode, file: string, railsRoot: string | null): (RubyImport | RubyGlob)[] {
-  const imports: (RubyImport | RubyGlob)[] = [];
+export function collectRubyFileLoads(root: RubyAstNode, file: string, railsRoot: string | null): (RubyImport | RubyAutoload | RubyGlob)[] {
+  const imports: (RubyImport | RubyAutoload | RubyGlob)[] = [];
   const railsDependencies: RubyImport[] = [];
   const loops: RubyAstNode[] = [];
+  const autoloads: {node: RubyAstNode; source: string}[] = [];
+  const loadPathUses: RubyAstNode[] = [];
   const computed: {arg: RubyAstNode; receiver: RubyAstNode | null; method: string}[] = [];
   const shadows = new Set<string>();
   // An application binding or reopening may override the builtin's methods.
@@ -153,7 +162,16 @@ export function collectRubyFileLoads(root: RubyAstNode, file: string, railsRoot:
     if (name) shadows.add(name);
     if (node.type === "method" || node.type === "singleton_method") shadows.add(node.childForFieldName("name")?.text ?? "");
 
+    if (node.type === "global_variable" && ["$LOAD_PATH", "$:"].includes(node.text)) loadPathUses.push(node);
     const call = rubyCall(node);
+    if (call?.method === "autoload" && (!call.receiver || call.receiver.type === "self") && !call.block && call.args.length === 2) {
+      const name = rubyLiteral(call.args[0]);
+      const source = pathString(call.args[1]);
+      const parent = node.parent;
+      const inModule = parent?.type === "body_statement" && ["class", "module"].includes(parent.parent?.type ?? "");
+      if ((inModule || parent?.type === "program") && typeof name === "string" && /^[A-Z]\w*$/.test(name)
+        && source && !source.split("/").some(part => !part || part === "." || part === "..")) autoloads.push({node, source});
+    }
     if (call?.block && (call.method === "each" || call.method === "glob")) loops.push(node);
     if (call?.method === "require_dependency" && !call.receiver && !call.block && call.args.length === 1) {
       const source = pathString(call.args[0]);
@@ -171,6 +189,22 @@ export function collectRubyFileLoads(root: RubyAstNode, file: string, railsRoot:
   });
   if (!shadows.has("require_dependency")) imports.push(...railsDependencies);
   const ctx = {file, railsRoot, shadows};
+  if (autoloads.length && !shadows.has("autoload")) {
+    // Only use load-path additions made by unconditional top-level statements
+    // in this source. A mutation we cannot interpret makes lookup ambiguous.
+    const additions = loadPathUses.map(use => {
+      const expr = use.parent;
+      if (expr?.type !== "binary" || expr.parent?.type !== "program" || expr.childForFieldName("left")?.id !== use.id
+        || expr.childForFieldName("operator")?.text !== "<<") return null;
+      const path = anchoredPath(expr.childForFieldName("right"), ctx);
+      return path === null ? null : {path, end: expr.endIndex};
+    });
+    if (additions.every(a => a !== null)) {
+      for (const {node, source} of autoloads) {
+        imports.push({kind: "autoload", source, loadPaths: additions.filter(a => a.end < node.startIndex).map(a => a.path)});
+      }
+    }
+  }
   for (const {arg, receiver, method} of computed) {
     if (shadows.has(method) || (receiver && !builtin(receiver, "Kernel", ctx))) continue;
     const call = rubyCall(arg);
