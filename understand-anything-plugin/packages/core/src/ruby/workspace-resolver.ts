@@ -4,6 +4,7 @@ import { RubyDependencyResolver, type RubyDependencyResolverOptions } from "./re
 import { isResqueSchedulePath, resqueScheduleDependencies } from "./resque-schedule.js";
 import { CucumberSteps } from "./cucumber-steps.js";
 import { rspecSubjects } from "./rspec-subjects.js";
+import { migrationDependencies } from "./migrations.js";
 import { RailsViewResolver } from "./rails-views.js";
 import { drawnRouteFiles, extractRailsRouteDependencies } from "./rails-routes.js";
 import type { DependencyDiagnostic, DependencyFact, RubyDependencyFailure, RubyInventoryFile } from "./types.js";
@@ -12,6 +13,7 @@ interface Context {
   prefix: string;
   resolver: RubyDependencyResolver;
   views: RailsViewResolver;
+  migrations: Map<string, DependencyFact[]>;
   routeFiles: Map<string, DependencyFact[]>;
   schedules: Map<string, DependencyFact[]>;
 }
@@ -104,7 +106,8 @@ export class RubyWorkspaceDependencyResolver {
       const views = new RailsViewResolver([...(viewPaths.get(prefix) ?? [])], projectRoot, resolver, options.plugin);
       const schedules = resqueScheduleDependencies(schedulePaths.get(prefix) ?? [], projectRoot, resolver, options.plugin);
       const routeFiles = resolver.applicationRootKnown ? drawnRouteFiles(resolver.sources, options.plugin) : new Map<string, DependencyFact[]>();
-      const context = {prefix, resolver, views, schedules, routeFiles};
+      const migrations = resolver.applicationRootKnown ? migrationDependencies(resolver.sources, options.plugin) : new Map<string, DependencyFact[]>();
+      const context = {prefix, resolver, views, schedules, routeFiles, migrations};
       this.projects.push(context);
       for (const path of schedules.keys()) this.owners.set(prefix + path, context);
       for (const {path} of inventory) this.owners.set(prefix + path, context);
@@ -184,7 +187,7 @@ export class RubyWorkspaceDependencyResolver {
     const localPath = path.slice(prefix.length);
     const facts = [...resolver.getDependencies(localPath), ...context.views.dependencies(localPath),
       ...rspecSubjects(localPath, resolver, this.options.plugin),
-      ...(context.schedules.get(localPath) ?? []), ...(context.routeFiles.get(localPath) ?? [])];
+      ...(context.schedules.get(localPath) ?? []), ...(context.routeFiles.get(localPath) ?? []), ...(context.migrations.get(localPath) ?? [])];
     const source = resolver.sources.get(localPath);
     if (source !== undefined && resolver.isRails && /(^|\/)config\/routes\.rb$/.test(localPath)) {
       const routes = extractRailsRouteDependencies({

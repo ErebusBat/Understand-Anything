@@ -174,9 +174,10 @@ function withinStaticConfiguration(node: RubyAstNode): boolean {
   return inApplication;
 }
 
-function databasePathKey(node: RubyAstNode | null | undefined) {
+export function databasePathKey(node: RubyAstNode | null | undefined, applicationConfig = false) {
   if (node?.type === "element_reference" && node.namedChildren.length === 2
-    && chain(node.childForFieldName("object")) === "Rails.application.config.paths") return rubyLiteral(node.namedChildren[1]);
+    && (chain(node.childForFieldName("object")) === "Rails.application.config.paths"
+      || applicationConfig && chain(node.childForFieldName("object")) === "config.paths")) return rubyLiteral(node.namedChildren[1]);
   return undefined;
 }
 
@@ -360,7 +361,7 @@ export function readRubyConfiguration(
     // Rails' database and migration path entries do not load source. Inspect
     // the block and appended expression normally: either can alter loaders.
     if (node.type === "element_reference") {
-      const key = databasePathKey(node);
+      const key = databasePathKey(node, path === "config/application.rb" && withinStaticConfiguration(node));
       const parent = node.parent;
       if (key === "db" && rubyCall(parent)?.method === "each" && parent?.childForFieldName("receiver")?.id === node.id) return false;
       if (key === "db/migrate" && parent?.type === "binary" && parent.childForFieldName("left")?.id === node.id

@@ -43,6 +43,15 @@ on the namespace at the draw site. For an explicit Grape mount, pragmatic mode
 can use a unique endpoint declaration and matching load path as evidence for
 an acronym spelling. Those edges carry `resolution: "inferred"`.
 
+When a Rails application explicitly loads Active Record, the resolver links
+the railtie registration in `config/application.rb` to numbered migration files
+under `db/migrate`. A supported literal migration-directory append in the
+application or an initializer links that registration to the files in its
+directory. For a conditional registration the evidence includes the guard.
+The `rails_migration` evidence describes discovery and carries the inferred
+resolution marker. It conveys no execution order or database deployment state.
+Database-specific paths supplied through YAML are outside this analysis.
+
 Factory references can originate in RSpec examples, FactoryBot attribute
 blocks, callbacks, and named association declarations. RSpec instance builders
 need evidence that the suite loads FactoryBot's syntax methods. A
