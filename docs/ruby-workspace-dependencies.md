@@ -70,7 +70,14 @@ unsupported. No Ruby or application configuration is executed.
 Legacy Rails applications can add eager-load roots with
 `config.eager_load_paths.push(*%W[...])` and copy them with
 `config.autoload_paths = config.eager_load_paths.dup`. The resolver recognizes
-this sequence when it can account for the paths in the copy. It also accepts
+this sequence when it can account for the paths in the copy. An application
+can also mirror its eager paths under a literal subdirectory by collecting
+existing directories with `each_with_object([])` and immediately pushing the
+result. Competing declarations in the base and mirror stay ambiguous. A literal
+prepend to the task or view path preserves constant lookup. An existing prepended
+view directory suppresses conventional template matches.
+
+The resolver also accepts
 literal compound uncountables such as `project_statistics` in an inflections
 initializer.
 

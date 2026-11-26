@@ -11,6 +11,7 @@ export interface RubyConfiguration {
   ignored: string[];
   generatorTemplateRoots: string[];
   inflections: RubyInflections;
+  customViews: boolean;
   unsafe: boolean;
 }
 
@@ -62,7 +63,7 @@ export function initialRubyConfiguration(paths: string[], isRails: boolean, clas
   return {
     isRails,
     roots: [...roots].sort().map(path => ({path, provenance: "Rails conventional app directories", kind: "conventional"})),
-    ignored: [], generatorTemplateRoots: [], inflections: new RubyInflections(), unsafe: false,
+    ignored: [], generatorTemplateRoots: [], inflections: new RubyInflections(), customViews: false, unsafe: false,
   };
 }
 
@@ -73,7 +74,7 @@ function chain(node: RubyAstNode | null): string | null {
   const call = rubyCall(node);
   if (!call || call.args.length || call.block) return null;
   const receiver = chain(call.receiver);
-  return receiver ? `${receiver}.${call.method}` : call.method;
+  return receiver ? `${receiver}.${call.method}` : call.receiver ? null : call.method;
 }
 
 const ROOT_KEYS = ["config.autoload_paths", "config.autoload_once_paths", "config.eager_load_paths"];
@@ -159,6 +160,48 @@ function rootArray(node: RubyAstNode, path: string, context: ConfigurationContex
   return [null];
 }
 
+/** Read an immediately consumed, existence-filtered mirror of the eager roots. */
+function eagerPathProjection(node: RubyAstNode): {prefix: string; push: RubyAstNode} | null {
+  const local = node.childForFieldName("left");
+  const collect = rubyCall(node.childForFieldName("right"));
+  if (node.parent?.type !== "body_statement" || node.parent.parent?.type !== "class"
+    || local?.type !== "identifier" || collect?.method !== "each_with_object"
+    || chain(collect.receiver) !== "config.eager_load_paths" || collect.args.length !== 1
+    || collect.args[0].type !== "array" || rubyStatements(collect.args[0]).length || !collect.block) return null;
+
+  const params = rubyStatements(collect.block.childForFieldName("parameters"));
+  const body = rubyStatements(collect.block.childForFieldName("body"));
+  if (params.length !== 2 || params.some(p => p.type !== "identifier") || body.length !== 2) return null;
+  const [binding, guard] = body;
+  const candidate = binding.childForFieldName("left");
+  const join = rubyCall(binding.childForFieldName("right"));
+  if (binding.type !== "assignment" || candidate?.type !== "identifier"
+    || new Set(["config", candidate.text, ...params.map(p => p.text)]).size !== 4 || local.text === "config"
+    || join?.method !== "join" || chain(join.receiver) !== "config.root" || join.block || join.args.length !== 2) return null;
+  const prefix = rubyLiteral(join.args[0]);
+  const relative = rubyCall(join.args[1]);
+  const pathname = rubyCall(relative?.receiver);
+  if (join.args[0].type !== "string" || typeof prefix !== "string" || !/^[\w-]+(?:\/[\w-]+)*$/.test(prefix)
+    || relative?.method !== "relative_path_from" || relative.block || relative.args.length !== 1
+    || chain(relative.args[0]) !== "config.root" || pathname?.method !== "new" || pathname.block
+    || rubyConstant(pathname.receiver)?.replace(/^::/, "") !== "Pathname" || pathname.args.length !== 1
+    || pathname.args[0].type !== "identifier" || pathname.args[0].text !== params[0].text) return null;
+
+  const append = guard.childForFieldName("body");
+  if (guard.type !== "if_modifier" || chain(guard.childForFieldName("condition")) !== candidate.text + ".exist?"
+    || append?.type !== "binary" || append.childForFieldName("operator")?.text !== "<<"
+    || append.childForFieldName("left")?.text !== params[1].text
+    || chain(append.childForFieldName("right")) !== candidate.text + ".to_s") return null;
+  let push = node.nextNamedSibling;
+  while (push?.type === "comment") push = push.nextNamedSibling;
+  const call = rubyCall(push);
+  const splat = call?.args[0];
+  if (!push || call?.method !== "push" || chain(call.receiver) !== "config.eager_load_paths" || call.block
+    || call.args.length !== 1 || splat?.type !== "splat_argument" || splat.namedChildren.length !== 1
+    || splat.namedChildren[0].type !== "identifier" || splat.namedChildren[0].text !== local.text) return null;
+  return {prefix, push};
+}
+
 function withinStaticConfiguration(node: RubyAstNode): boolean {
   let inApplication = false;
   let foundClass = false;
@@ -193,7 +236,7 @@ export function readRubyConfiguration(
     diagnostics.push({path, code, message, line: node.startPosition.row + 1});
     if (unsafe) config.unsafe = true;
   };
-  const addRoot = (root: RootPath, node: RubyAstNode) => {
+  const addRoot = (root: RootPath, node: RubyAstNode, optional = false) => {
     const value = root.path;
     if (!value || value.startsWith("/") || value.includes("\\") || /^[a-z]:/i.test(value) || !root.expanded && value.split("/").includes("..")) {
       diagnose(node, "unsupported_root_path", `Autoload root is outside the supported relative path subset: ${value}`);
@@ -220,23 +263,55 @@ export function readRubyConfiguration(
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        diagnose(node, "inactive_autoload_root", `Autoload directory does not exist: ${normalized}`, false);
+        if (!optional) diagnose(node, "inactive_autoload_root", `Autoload directory does not exist: ${normalized}`, false);
+        // Explicit entries remain in the collection even when the base directory is absent.
+        if (!optional) return normalized;
       } else diagnose(node, "unsupported_root_path", `Cannot inspect autoload directory: ${normalized}`);
       return;
     }
     config.roots.push({path: normalized, provenance: `${path}:${node.startPosition.row + 1}`, kind: "configured"});
+    return normalized;
   };
   let addedAutoloadPaths = false;
   const inLoaderConfiguration = (node: RubyAstNode) =>
     (path === "config/application.rb" || context.engineRoot !== undefined && /(?:^|\/)engine\.rb$/.test(path))
     && withinStaticConfiguration(node);
-  const addPaths = (values: (RootPath | null)[], node: RubyAstNode) => {
+  const eager = new Set(config.roots.filter(root => root.provenance === "Rails conventional app directories").map(root => root.path));
+  const projectedPushes = new Set<number>();
+  const addPaths = (values: (RootPath | null)[], node: RubyAstNode, collection: string | null) => {
     if (values.some(v => v === null)) diagnose(node, "unsupported_autoload_config", "Root expressions must be static literal paths, root joins/maps, immutable local paths, or File.expand_path with a known root/__FILE__ base");
-    else for (const value of values) addRoot(value!, node);
+    else for (const value of values) {
+      const added = addRoot(value!, node);
+      if (added && collection === "config.eager_load_paths") eager.add(added);
+    }
   };
   walkRuby(root, node => {
     const call = rubyCall(node);
     const receiver = chain(call?.receiver ?? null);
+    if (projectedPushes.has(node.id)) return false;
+    if (node.type === "assignment" && path === "config/application.rb" && withinStaticConfiguration(node)) {
+      const projection = eagerPathProjection(node);
+      if (projection) {
+        for (const source of [...eager]) {
+          const added = addRoot({path: posix.join(projection.prefix, source)}, projection.push, true);
+          if (added) eager.add(added);
+        }
+        projectedPushes.add(projection.push.id);
+        return false;
+      }
+    }
+    if (call?.method === "unshift" && !call.block && call.args.length === 1 && inLoaderConfiguration(node)) {
+      const collection = databasePathKey(call.receiver, true);
+      const value = rootExpression(call.args[0], path, context, false)?.path;
+      if ((collection === "lib/tasks" || collection === "app/views") && value
+        && /^[\w-]+(?:\/[\w-]+)*$/.test(value)) {
+        if (collection === "app/views") {
+          try { if (statSync(resolve(context.projectRoot, value)).isDirectory()) config.customViews = true; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") config.customViews = true; }
+        }
+        return false;
+      }
+    }
     if (call?.method === "push" && receiver === "config.generators.templates" && inLoaderConfiguration(node) && !call.block) {
       for (const arg of call.args) {
         const value = rootExpression(arg, path, context, false)?.path;
@@ -304,7 +379,7 @@ export function readRubyConfiguration(
         diagnose(node, "unsupported_autoload_config", "Loader paths can only be pushed in unconditional application/engine configuration");
       } else {
         addPaths(call.args.flatMap(arg => arg.type === "splat_argument" && arg.namedChildren.length === 1
-          ? rootArray(arg.namedChildren[0], path, context) : [rootExpression(arg, path, context)]), node);
+          ? rootArray(arg.namedChildren[0], path, context) : [rootExpression(arg, path, context)]), node, receiver);
         if (receiver === "config.autoload_paths") addedAutoloadPaths = true;
       }
       return false;
@@ -321,7 +396,7 @@ export function readRubyConfiguration(
         return false;
       }
       const values = operator === "<<" ? [rootExpression(right, path, context)] : rootArray(right, path, context);
-      addPaths(values, node);
+      addPaths(values, node, key);
       if (key === "config.autoload_paths") addedAutoloadPaths = true;
       return false;
     }

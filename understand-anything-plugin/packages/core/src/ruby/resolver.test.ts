@@ -707,6 +707,52 @@ describe("bounded Rails dependency resolver", () => {
     expect(resolver.configuration.unsafe).toBe(true);
   });
 
+  const mirror = `copies = config.eager_load_paths.each_with_object([]) do |original, result|
+    copy = config.root.join('extensions', Pathname.new(original).relative_path_from(config.root))
+    result << copy.to_s if copy.exist?
+  end
+  config.eager_load_paths.push(*copies)`;
+
+  it.each([false, true])("resolves existing mirrored eager roots (overlay present: %s)", present => {
+    const {resolver} = setup({
+      "config/application.rb": `class Application < Rails::Application
+        config.eager_load_paths << 'lib'
+        config.autoload_paths << 'extras'
+        ${mirror}
+        config.paths['app/views'].unshift "#{config.root}/extensions/app/views"
+        config.paths['lib/tasks'].unshift "#{config.root}/extensions/lib/tasks"
+      end`,
+      "app/models/item.rb": "class Item; end",
+      "lib/tool.rb": "class Tool; end",
+      "extras/helper.rb": "class Helper; end",
+      ...(present ? {
+        "extensions/app/models/item.rb": "class Item; end",
+        "extensions/app/models/addition.rb": "class Addition; end",
+        "extensions/lib/probe.rb": "class Probe; end",
+        "extensions/extras/spare.rb": "class Spare; end",
+        "extensions/app/views/sample.html.erb": "",
+      } : {}),
+    });
+    expect(resolver.inferenceBlocked).toBe(false);
+    expect(resolver.configuration.customViews).toBe(present);
+    expect(resolver.resolveConstant("Item")).toBe(present ? null : "app/models/item.rb");
+    expect(resolver.resolveConstant("Addition")).toBe(present ? "extensions/app/models/addition.rb" : null);
+    expect(resolver.resolveConstant("Probe")).toBe(present ? "extensions/lib/probe.rb" : null);
+    expect(resolver.resolveConstant("Tool")).toBe("lib/tool.rb");
+    expect(resolver.resolveConstant("Spare")).toBeNull();
+  });
+
+  it.each([
+    mirror.replace("extensions", "../external"),
+    mirror.replace("copy.exist?", "original.exist?"),
+    mirror.replace("result <<", "change(result); result <<"),
+    mirror.replace("*copies", "*other"),
+    mirror.replace("config.eager_load_paths.push", "copies.clear; config.eager_load_paths.push"),
+  ])("retains uncertainty for unsupported eager-root projections", expression => {
+    const {resolver} = setup({"config/application.rb": `class Application < Rails::Application; ${expression}; end`});
+    expect(resolver.inferenceBlocked).toBe(true);
+  });
+
   it("resolves controller routes with legacy Rails eager roots and generator inputs", () => {
     const routes = "Rails.application.routes.draw { get '/autocomplete/projects' => 'autocomplete#projects' }";
     const {resolver} = setup({

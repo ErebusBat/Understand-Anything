@@ -145,7 +145,7 @@ export class RailsViewResolver {
 
   constructor(views: string[], projectRoot: string, private readonly resolver: RubyDependencyResolver,
     private readonly plugin: TreeSitterPlugin) {
-    if (!views.length || !resolver.isRails || resolver.inferenceBlocked) return;
+    if (!views.length || resolver.configuration.customViews || !resolver.isRails || resolver.inferenceBlocked) return;
     const root = join(projectRoot, "app/views");
     try {
       if (safeRubySourcePath(projectRoot, "app/views") !== root) return;
