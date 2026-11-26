@@ -3,6 +3,7 @@ import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import type { TreeSitterPlugin } from "../plugins/tree-sitter-plugin.js";
 import { rubyCall, rubyConstant, rubyLiteral, rubyOptions, rubySelfSingletonClass, rubyStatements, walkRuby, type RubyAstNode } from "./ast.js";
 import { classicRailsMajor, detectRailsApplication, initialRubyConfiguration, readRubyConfiguration, type RubyConfiguration } from "./config.js";
+import { earlyInitializerMatcher } from "./initializer-glob.js";
 import { grapeDependencyArguments } from "./grape-api.js";
 import { rubyMethodEvidence } from "./singleton-methods.js";
 import { RubyTestSuites } from "./spec-registry.js";
@@ -151,6 +152,7 @@ export class RubyDependencyResolver {
     const autoloadPaths = paths.filter(path => path.endsWith(".rb"));
     const trees = new Map<string, { application: boolean; engines: boolean }>();
     const failedTemplateCandidates: string[] = [];
+    let matchesEarlyInitializer: ((path: string) => boolean) | null = null;
     let gemfileMajor: number | undefined;
     for (const path of paths) {
       const autoloadable = path.endsWith(".rb");
@@ -163,6 +165,7 @@ export class RubyDependencyResolver {
       }
       try {
         const detected = plugin.withSyntaxTree(path, source, root => {
+          if (path === "config/application.rb") matchesEarlyInitializer = earlyInitializerMatcher(root);
           this.specRegistry.index(path, root);
           this.methodFacts.set(path, collectRubyMethodCalls(root));
           if (path === "Gemfile") gemfileMajor = classicRailsMajor(root);
@@ -207,14 +210,20 @@ export class RubyDependencyResolver {
       }
     }
     const configPrefixes = ["config/", ...engineConfigPrefixes];
-    for (const [path, source] of this.sources) {
-      if (!path.endsWith(".rb")) continue;
-      if (configPrefixes.some(prefix => path.startsWith(prefix + "initializers/"))) this.initializerPaths.add(path);
-      if (configPrefixes.some(prefix => path.startsWith(prefix)) || trees.get(path)?.engines) {
-        plugin.withSyntaxTree(path, source, root => readRubyConfiguration(path, root, this.configuration, this.collectedDiagnostics, {
-          projectRoot, applicationRootKnown:this.applicationRootKnown, engineRoot:engineRoots.get(path),
-        }));
-      }
+    const early = new Set([...this.sources.keys()].filter(path => matchesEarlyInitializer?.(path)));
+    const configurationFiles = [...this.sources].filter(([path]) => path.endsWith(".rb")
+      && (configPrefixes.some(prefix => path.startsWith(prefix)) || trees.get(path)?.engines));
+    if (early.size) {
+      // Register the application configuration first, then run early files in
+      // the glob's lexical order before reading standard initializers.
+      const phase = (path: string) => early.has(path) ? 1 : path.startsWith("config/initializers/") ? 2 : 0;
+      configurationFiles.sort(([a], [b]) => phase(a) - phase(b) || compare(a, b));
+    }
+    for (const [path, source] of configurationFiles) {
+      if (early.has(path) || configPrefixes.some(prefix => path.startsWith(prefix + "initializers/"))) this.initializerPaths.add(path);
+      plugin.withSyntaxTree(path, source, root => readRubyConfiguration(path, root, this.configuration, this.collectedDiagnostics, {
+        projectRoot, applicationRootKnown:this.applicationRootKnown, engineRoot:engineRoots.get(path), earlyInitializer: early.has(path),
+      }));
     }
     // A generator input can have a .rb suffix while containing unrendered
     // ERB. Only exempt explicitly configured template directories outside all

@@ -79,7 +79,7 @@ function chain(node: RubyAstNode | null): string | null {
 
 const ROOT_KEYS = ["config.autoload_paths", "config.autoload_once_paths", "config.eager_load_paths"];
 interface RootPath { path: string; expanded?: boolean }
-interface ConfigurationContext { projectRoot: string; applicationRootKnown: boolean; engineRoot?: string }
+interface ConfigurationContext { projectRoot: string; applicationRootKnown: boolean; engineRoot?: string; earlyInitializer: boolean }
 
 function rootBase(node: RubyAstNode | null, context: ConfigurationContext): string | null {
   const value = chain(node);
@@ -359,7 +359,7 @@ export function readRubyConfiguration(
       const locale = call.args.length ? rubyLiteral(call.args[0]) : "en";
       const block = call.block;
       const params = rubyStatements(block?.childForFieldName("parameters"));
-      if (!isTopLevel(node) || !path.startsWith("config/initializers/") || !block || call.args.length > 1 || locale !== "en" || params.length !== 1 || params[0].type !== "identifier") {
+      if (!isTopLevel(node) || !(context.earlyInitializer || path.startsWith("config/initializers/")) || !block || call.args.length > 1 || locale !== "en" || params.length !== 1 || params[0].type !== "identifier") {
         diagnose(node, "unsupported_inflections", "Only unconditional English literal inflection blocks are supported");
         config.inflections.supported = false;
         return false;
@@ -386,7 +386,7 @@ export function readRubyConfiguration(
     }
     if (call?.method === "inflect" && /^Rails\.autoloaders\.(main|once)\.inflector$/.test(chain(call.receiver) ?? "")) {
       const options = rubyOptions(call.args);
-      if (!isTopLevel(node) || !path.startsWith("config/initializers/") || call.block || !options || [...options].some(([k,v]) => !/^[a-z]\w*$/.test(k) || typeof v !== "string" || !/^[A-Z]\w*$/.test(v))) {
+      if (!isTopLevel(node) || !(context.earlyInitializer || path.startsWith("config/initializers/")) || call.block || !options || [...options].some(([k,v]) => !/^[a-z]\w*$/.test(k) || typeof v !== "string" || !/^[A-Z]\w*$/.test(v))) {
         diagnose(node, "unsupported_inflections", "Only unconditional literal basename inflector overrides are supported");
         config.inflections.supported = false;
       } else for (const [key,value] of options) {
