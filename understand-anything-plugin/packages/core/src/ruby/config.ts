@@ -160,11 +160,28 @@ function rootArray(node: RubyAstNode, path: string, context: ConfigurationContex
   return [null];
 }
 
-/** Read an immediately consumed, existence-filtered mirror of the eager roots. */
-function eagerPathProjection(node: RubyAstNode): {prefix: string; push: RubyAstNode} | null {
+/** A direct branch in the application class. Its predicate stays unevaluated. */
+function conditionalLoaderStatement(node: RubyAstNode): boolean {
+  const branch = node.parent;
+  const guard = branch?.parent;
+  return !!branch && ["then", "else"].includes(branch.type) && !!guard && ["if", "unless"].includes(guard.type)
+    && guard.parent?.type === "body_statement" && guard.parent.parent?.type === "class" && withinStaticConfiguration(guard);
+}
+
+function absentLoaderPath(path: string | undefined, projectRoot: string): boolean {
+  if (!path || !/^[\w-]+(?:\/[\w-]+)*$/.test(path)) return false;
+  try { statSync(resolve(projectRoot, path)); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+  return false;
+}
+
+/** A local array of mirrored eager roots, followed by a splatted push.
+ * In a branch, accept only a projection whose entire prefix and every
+ * additional literal entry are absent, so either outcome has the same roots. */
+function eagerPathProjection(node: RubyAstNode, path: string, context: ConfigurationContext, conditional: boolean): {prefix: string; push: RubyAstNode} | null {
   const local = node.childForFieldName("left");
   const collect = rubyCall(node.childForFieldName("right"));
-  if (node.parent?.type !== "body_statement" || node.parent.parent?.type !== "class"
+  if (!conditional && (node.parent?.type !== "body_statement" || node.parent.parent?.type !== "class")
     || local?.type !== "identifier" || collect?.method !== "each_with_object"
     || chain(collect.receiver) !== "config.eager_load_paths" || collect.args.length !== 1
     || collect.args[0].type !== "array" || rubyStatements(collect.args[0]).length || !collect.block) return null;
@@ -187,13 +204,23 @@ function eagerPathProjection(node: RubyAstNode): {prefix: string; push: RubyAstN
     || rubyConstant(pathname.receiver)?.replace(/^::/, "") !== "Pathname" || pathname.args.length !== 1
     || pathname.args[0].type !== "identifier" || pathname.args[0].text !== params[0].text) return null;
 
-  const append = guard.childForFieldName("body");
-  if (guard.type !== "if_modifier" || chain(guard.childForFieldName("condition")) !== candidate.text + ".exist?"
-    || append?.type !== "binary" || append.childForFieldName("operator")?.text !== "<<"
+  if (conditional && !absentLoaderPath(prefix, context.projectRoot)) return null;
+  const filtered = guard.type === "if_modifier";
+  if (filtered ? chain(guard.childForFieldName("condition")) !== candidate.text + ".exist?" : !conditional) return null;
+  const append = filtered ? guard.childForFieldName("body") : guard;
+  if (append?.type !== "binary" || append.childForFieldName("operator")?.text !== "<<"
     || append.childForFieldName("left")?.text !== params[1].text
     || chain(append.childForFieldName("right")) !== candidate.text + ".to_s") return null;
   let push = node.nextNamedSibling;
-  while (push?.type === "comment") push = push.nextNamedSibling;
+  while (push) {
+    if (push.type !== "comment") {
+      if (!conditional || push.type !== "binary" || push.childForFieldName("operator")?.text !== "<<"
+        || push.childForFieldName("left")?.text !== local.text) break;
+      const value = push.childForFieldName("right");
+      if (!value || !absentLoaderPath(rootExpression(value, path, context, false)?.path, context.projectRoot)) return null;
+    }
+    push = push.nextNamedSibling;
+  }
   const call = rubyCall(push);
   const splat = call?.args[0];
   if (!push || call?.method !== "push" || chain(call.receiver) !== "config.eager_load_paths" || call.block
@@ -278,6 +305,7 @@ export function readRubyConfiguration(
     && withinStaticConfiguration(node);
   const eager = new Set(config.roots.filter(root => root.provenance === "Rails conventional app directories").map(root => root.path));
   const projectedPushes = new Set<number>();
+  let conditionalEagerEntries = false;
   const addPaths = (values: (RootPath | null)[], node: RubyAstNode, collection: string | null) => {
     if (values.some(v => v === null)) diagnose(node, "unsupported_autoload_config", "Root expressions must be static literal paths, root joins/maps, immutable local paths, or File.expand_path with a known root/__FILE__ base");
     else for (const value of values) {
@@ -289,22 +317,29 @@ export function readRubyConfiguration(
     const call = rubyCall(node);
     const receiver = chain(call?.receiver ?? null);
     if (projectedPushes.has(node.id)) return false;
-    if (node.type === "assignment" && path === "config/application.rb" && withinStaticConfiguration(node)) {
-      const projection = eagerPathProjection(node);
-      if (projection) {
-        for (const source of [...eager]) {
-          const added = addRoot({path: posix.join(projection.prefix, source)}, projection.push, true);
-          if (added) eager.add(added);
+    const conditional = path === "config/application.rb" && conditionalLoaderStatement(node);
+    if (node.type === "assignment" && path === "config/application.rb" && (conditional || withinStaticConfiguration(node))) {
+      const projection = eagerPathProjection(node, path, context, conditional);
+      if (projection && (conditional || !conditionalEagerEntries)) {
+        if (conditional) {
+          // The branch can add absent strings. A later mirror of those strings
+          // could exist even though the original paths do not.
+          conditionalEagerEntries = true;
+        } else {
+          for (const source of [...eager]) {
+            const added = addRoot({path: posix.join(projection.prefix, source)}, projection.push, true);
+            if (added) eager.add(added);
+          }
         }
         projectedPushes.add(projection.push.id);
         return false;
       }
     }
-    if (call?.method === "unshift" && !call.block && call.args.length === 1 && inLoaderConfiguration(node)) {
+    if (call?.method === "unshift" && !call.block && call.args.length === 1 && (conditional || inLoaderConfiguration(node))) {
       const collection = databasePathKey(call.receiver, true);
       const value = rootExpression(call.args[0], path, context, false)?.path;
       if ((collection === "lib/tasks" || collection === "app/views") && value
-        && /^[\w-]+(?:\/[\w-]+)*$/.test(value)) {
+        && /^[\w-]+(?:\/[\w-]+)*$/.test(value) && (!conditional || absentLoaderPath(value, context.projectRoot))) {
         if (collection === "app/views") {
           try { if (statSync(resolve(context.projectRoot, value)).isDirectory()) config.customViews = true; }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") config.customViews = true; }
