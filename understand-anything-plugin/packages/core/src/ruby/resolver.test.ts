@@ -328,6 +328,25 @@ describe("bounded Rails dependency resolver", () => {
     expect(targets(strict, "app/models/report.rb", "include")).toEqual([]);
   });
 
+  it("recognizes controller concerns when an initializer reopens the framework module", () => {
+    const target = "app/controllers/concerns/accepts_invites.rb";
+    const controller = "app/controllers/confirmations_controller.rb";
+    const files = {
+      [target]: "module AcceptsInvites; extend ActiveSupport::Concern; end",
+      [controller]: "class ConfirmationsController < Devise::ConfirmationsController; include AcceptsInvites; end",
+      "config/initializers/concern.rb": "module ActiveSupport; module Concern; prepend Features; end; end",
+    };
+    const {resolver, inventory, root} = setup(files);
+    expect(resolver.getDependencies(controller)).toContainEqual(expect.objectContaining({target, kind: "include", resolution: "inferred"}));
+    const strict = createRubyDependencyResolver({projectRoot: root, files: inventory, plugin, mixinResolution: "strict"});
+    expect(targets(strict, controller, "include")).toEqual([]);
+    for (const additions of [
+      {"app/services/active_support/concern.rb": "module ActiveSupport::Concern; end"},
+      {"config/initializers/shadow.rb": "module Devise; class ConfirmationsController; AcceptsInvites = Other; end; end"},
+      {"app/controllers/confirmations_controller.rb": "class ConfirmationsController < Devise::ConfirmationsController; include arbitrary; include AcceptsInvites; end"},
+    ]) expect(targets(setup({...files, ...additions} as Record<string, string>).resolver, controller, "include")).toEqual([]);
+  });
+
   it("only infers unique, qualified mixin modules without a known lexical or inherited shadow", () => {
     const {resolver} = setup({
       "app/models/features/tracking.rb": "module Features::Tracking; end",
