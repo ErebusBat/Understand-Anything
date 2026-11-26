@@ -222,10 +222,113 @@ function visitRoutes(body: RubyAstNode | null, scope: RouteScope, resolver: Rout
   }
 }
 
-export function extractRailsRouteDependencies({ path, source, applicationSource, plugin, resolver }: {
+function applicationDrawBody(statement: RubyAstNode, names: string[]): RubyAstNode | null {
+  const draw = rubyCall(statement);
+  const routes = rubyCall(draw?.receiver);
+  const application = rubyCall(routes?.receiver);
+  const named = rubyConstant(routes?.receiver)?.replace(/^::/, "");
+  const defaultApplication = application?.method === "application" && application.args.length === 0 && !application.block
+    && rubyConstant(application.receiver)?.replace(/^::/, "") === "Rails";
+  const recognized = draw?.method === "draw" && draw.args.length === 0 && draw.block
+    && routes?.method === "routes" && routes.args.length === 0 && !routes.block
+    && (defaultApplication || (named && names.length === 1 && named === names[0]));
+  return recognized && draw.block && !draw.block.childForFieldName("parameters") ? draw.block.childForFieldName("body") : null;
+}
+
+// File lookup for Mapper#draw is independent of the namespace or URL prefix
+// inherited by the included routes. Follow only blocks that keep the mapper.
+const MAPPER_SCOPES = new Set(["scope", "namespace", "constraints", "controller", "defaults",
+  "resources", "resource", "member", "collection", "new"]);
+
+export function drawnRouteFiles(sources: Map<string, string>, plugin: TreeSitterPlugin): Map<string, DependencyFact[]> {
+  const facts = new Map<string, DependencyFact[]>();
+  const app = sources.get("config/application.rb");
+  const main = "config/routes.rb";
+  if (!app || !sources.has(main)) return facts;
+  const names = plugin.withSyntaxTree("config/application.rb", app, applicationClasses);
+  const directory = routeDrawDirectory(sources, plugin);
+  if (!directory) return facts;
+  const pending = new Set([main]);
+  for (const path of pending) {
+    const dependencies: DependencyFact[] = [];
+    function visit(body: RubyAstNode | null) {
+      for (const statement of rubyStatements(body)) {
+        const call = rubyCall(statement);
+        if (!call || call.receiver) continue;
+        if (call.block && MAPPER_SCOPES.has(call.method) && !call.block.childForFieldName("parameters")) {
+          visit(call.block.childForFieldName("body"));
+        } else if (call.method === "draw" && !call.block && call.args.length === 1) {
+          const name = rubyLiteral(call.args[0]);
+          if (typeof name !== "string" || !CONTROLLER_PATH.test(name)) continue;
+          const target = directory + "/" + name + ".rb";
+          if (target === path || !sources.has(target)) continue;
+          dependencies.push({target, type: "depends_on", kind: "file_read", reference: "draw " + call.args[0].text,
+            line: statement.startPosition.row + 1, resolution: "inferred"});
+          pending.add(target);
+        }
+      }
+    }
+    plugin.withSyntaxTree(path, sources.get(path)!, root => {
+      if (path === main) {
+        for (const statement of rubyStatements(root)) visit(applicationDrawBody(statement, names));
+      } else visit(root);
+    });
+    if (dependencies.length) facts.set(path, dependencies);
+  }
+  return facts;
+}
+
+// Older Rails applications can implement Mapper#draw themselves. Read the
+// directory from a simple instance_eval(File.read(Rails.root.join(...))) body.
+// An unknown replacement invalidates the conventional directory.
+function routeDrawDirectory(sources: Map<string, string>, plugin: TreeSitterPlugin): string | null {
+  const directories: (string | null)[] = [];
+  for (const [path, source] of sources) {
+    if (!path.startsWith("config/initializers/") || !source.includes("draw")) continue;
+    plugin.withSyntaxTree(path, source, root => {
+      function visit(body: RubyAstNode | null, nesting: string) {
+        for (const node of rubyStatements(body)) {
+          if (node.type === "method" && node.childForFieldName("name")?.text === "draw"
+            && nesting === "ActionDispatch::Routing::Mapper") directories.push(mapperReadDirectory(node));
+          if (node.type !== "class" && node.type !== "module") continue;
+          const name = rubyConstant(node.childForFieldName("name"));
+          if (name) visit(node.childForFieldName("body"), name.startsWith("::") ? name.slice(2) : [nesting, name].filter(Boolean).join("::"));
+        }
+      }
+      visit(root, "");
+    });
+  }
+  if (!directories.length) return "config/routes";
+  return directories.length === 1 ? directories[0] : null;
+}
+
+function mapperReadDirectory(method: RubyAstNode): string | null {
+  const params = rubyStatements(method.childForFieldName("parameters"));
+  const body = rubyStatements(method.childForFieldName("body"));
+  if (params.length !== 1 || params[0].type !== "identifier" || body.length !== 1) return null;
+
+  const evaluate = rubyCall(body[0]);
+  const read = rubyCall(evaluate?.args[0]);
+  const join = rubyCall(read?.args[0]);
+  const base = rubyCall(join?.receiver);
+  if (evaluate?.method !== "instance_eval" || evaluate.receiver || evaluate.block || evaluate.args.length !== 1
+    || read?.method !== "read" || rubyConstant(read.receiver)?.replace(/^::/, "") !== "File" || read.block || read.args.length !== 1
+    || join?.method !== "join" || join.block || join.args.length !== 1 || join.args[0].type !== "string"
+    || base?.method !== "root" || base.args.length || base.block || rubyConstant(base.receiver)?.replace(/^::/, "") !== "Rails") return null;
+
+  const [prefix, variable, suffix, extra] = rubyStatements(join.args[0]);
+  if (extra || prefix?.type !== "string_content" || !prefix.text.endsWith("/") || variable?.type !== "interpolation"
+    || variable.namedChildCount !== 1 || variable.namedChildren[0].text !== params[0].text
+    || suffix?.type !== "string_content" || suffix.text !== ".rb") return null;
+  const directory = prefix.text.slice(0, -1);
+  return CONTROLLER_PATH.test(directory) ? directory : null;
+}
+
+export function extractRailsRouteDependencies({ path, source, applicationSource, plugin, resolver, routeFiles = [] }: {
   path: string;
   source: string;
   applicationSource?: string;
+  routeFiles?: DependencyFact[];
   plugin: TreeSitterPlugin;
   resolver: RouteResolver;
 }): { dependencies: DependencyFact[]; diagnostics: DependencyDiagnostic[] } {
@@ -233,6 +336,9 @@ export function extractRailsRouteDependencies({ path, source, applicationSource,
   const diagnostics: DependencyDiagnostic[] = [];
   if (!resolver.isRails || !/(^|\/)config\/routes\.rb$/.test(path)) return { dependencies, diagnostics };
   const reject = (node: RubyAstNode | null, message: string) => {
+    const call = rubyCall(node);
+    if (node && call?.method === "draw" && !call.receiver && !call.block && call.args.length === 1
+      && routeFiles.some(f => f.line === node.startPosition.row + 1 && f.reference === "draw " + call.args[0].text)) return;
     diagnostics.push({ path, code: "unsupported-route", message, ...(node ? { line: node.startPosition.row + 1 } : {}) });
   };
   // An engine's isolated namespace cannot be inferred from the route filename.
@@ -245,20 +351,12 @@ export function extractRailsRouteDependencies({ path, source, applicationSource,
     : [];
   plugin.withSyntaxTree(path, source, root => {
     for (const statement of rubyStatements(root)) {
-      const draw = rubyCall(statement);
-      const routes = rubyCall(draw?.receiver);
-      const application = rubyCall(routes?.receiver);
-      const named = rubyConstant(routes?.receiver)?.replace(/^::/, "");
-      const defaultApplication = application?.method === "application" && application.args.length === 0 && !application.block
-        && rubyConstant(application.receiver)?.replace(/^::/, "") === "Rails";
-      const recognized = draw?.method === "draw" && draw.args.length === 0 && draw.block
-        && routes?.method === "routes" && routes.args.length === 0 && !routes.block
-        && (defaultApplication || (named && names.length === 1 && named === names[0]));
-      if (!recognized || !draw?.block || draw.block.childForFieldName("parameters")) {
+      const routeBody = applicationDrawBody(statement, names);
+      if (!routeBody) {
         reject(statement, "Expected a direct routes.draw block on Rails.application or the configured application class.");
         continue;
       }
-      visitRoutes(draw.block.childForFieldName("body"), {prefix: "", guards: []}, resolver, site => {
+      visitRoutes(routeBody, {prefix: "", guards: []}, resolver, site => {
         const {node, reference, guards} = site;
         const line = node.startPosition.row + 1;
         let target: string | null;
