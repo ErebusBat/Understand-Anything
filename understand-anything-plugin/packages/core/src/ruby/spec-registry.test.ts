@@ -146,6 +146,33 @@ describe("legacy FactoryGirl suites", () => {
     expect(index({...files, [source]: "FactoryGirl = Other\n" + association}, false, source)).toEqual([]);
   });
 
+  it("resolves named associations, evaluator builders and callback builders in factory definitions", () => {
+    const source = "spec/factories/orders.rb";
+    const provider = "spec/factories/accounts.rb";
+    const sequence = "spec/factories/sequences.rb";
+    const files = {
+      [provider]: "FactoryBot.define { factory :account }", [sequence]: "FactoryBot.define { sequence(:number) { |n| n } }",
+      [source]: `FactoryBot.define do
+        factory :order do
+          owner factory: :account
+          contact { build(:account) }
+          number { generate(:number) }
+          trait :paid do
+            after(:create) { |order| create_list(:account, 2) }
+          end
+          billed_to strategy: :build, factory: [:account, :active]
+          ignored { other.build(:account) }
+          after(:create) { other.instance_eval { build(:account) } }
+        end
+      end`,
+    };
+    expect(index(files, false, source).map(f => [f.kind, f.target, f.line])).toEqual([
+      ["factory_association", provider, 3], ["factory", provider, 4], ["factory_sequence", sequence, 5], ["factory", provider, 7],
+      ["factory_association", provider, 9],
+    ]);
+    expect(index({...files, [source]: "FactoryBot.define { factory(:order) { build { 1 }; contact { build(:account) } } }"}, false, source)).toEqual([]);
+  });
+
   it("links explicitly generated, unique global sequences including aliases and excludes scoped sequences", () => {
     const sequence = "test/factories/sequences.rb", source = "features/step_definitions/signup.rb";
     const files = {...suite, [sequence]: `FactoryGirl.define do
