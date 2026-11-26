@@ -742,6 +742,47 @@ describe("bounded Rails dependency resolver", () => {
     expect(resolver.resolveConstant("Spare")).toBeNull();
   });
 
+  const optionalMirror = mirror.replace(" if copy.exist?", "").replace("config.eager_load_paths.push",
+    'copies << "#{config.root}/optional/jobs"\nconfig.eager_load_paths.push');
+  const optionalBranch = `if Distribution.enabled?
+    ${optionalMirror}
+    config.paths['lib/tasks'].unshift "#{config.root}/optional/tasks"
+    config.paths['app/views'].unshift "#{config.root}/optional/views"
+  end`;
+
+  it("preserves constant lookup when either branch yields the same existing directories", () => {
+    const {resolver} = setup({
+      "config/application.rb": `class Application < Rails::Application
+        ${optionalBranch}
+        config.autoload_paths = config.eager_load_paths.dup
+      end`,
+      "app/models/item.rb": "class Item; end",
+    });
+    expect(resolver.inferenceBlocked).toBe(false);
+    expect(resolver.resolveConstant("Item")).toBe("app/models/item.rb");
+  });
+
+  it.each(["extensions/app/models/item.rb", "optional/jobs/worker.rb", "optional/views/item.html.erb"])(
+    "retains conditional directory uncertainty when %s exists", path => {
+      const {resolver} = setup({
+        "config/application.rb": `class Application < Rails::Application; ${optionalBranch}; end`,
+        [path]: "",
+      });
+      expect(resolver.inferenceBlocked).toBe(true);
+    });
+
+  it.each([
+    optionalBranch.replace("/optional/jobs", "/../outside"),
+    optionalBranch.replace('copies << "#{config.root}/optional/jobs"', "mutate(copies)"),
+    optionalBranch.replace("Distribution.enabled?", "config.eager_load_paths.clear"),
+    optionalBranch.replace("optional/views", "optional/views/#{name}"),
+    optionalBranch.replace(/end$/, "else; config.autoload_paths.clear; end"),
+    optionalBranch + "\n" + mirror,
+  ])("keeps unknown branch effects blocked", expression => {
+    const {resolver} = setup({"config/application.rb": `class Application < Rails::Application; ${expression}; end`});
+    expect(resolver.inferenceBlocked).toBe(true);
+  });
+
   it.each([
     mirror.replace("extensions", "../external"),
     mirror.replace("copy.exist?", "original.exist?"),
