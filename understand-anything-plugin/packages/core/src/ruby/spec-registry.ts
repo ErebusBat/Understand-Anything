@@ -64,7 +64,7 @@ function factoryDefinition(node: RubyAstNode): FactoryRegistry | undefined {
   }
 }
 
-type Site = {kind: "rspec_shared_group" | "factory" | "factory_association" | "factory_sequence"; registry: "RSpec" | FactoryRegistry; key: string; reference: string; line: number; bareBuilder?: string};
+type Site = {kind: "rspec_shared_group" | "factory" | "factory_association" | "factory_sequence"; registry: "RSpec" | FactoryRegistry; key: string; reference: string; line: number; bareBuilder?: string; rspecSet?: boolean};
 type Providers = Map<string, string | null>;
 
 /** A second definition, including one with uncertain visibility, rules out
@@ -139,6 +139,7 @@ export class RubySpecRegistry {
   }
 
   index(path: string, root: RubyAstNode): void {
+    this.factorySyntax.indexSetBundle(path, root);
     if (!/^(spec|test|features)\/.*\.rb$/.test(path)) return;
     const spec = path.startsWith("spec/");
     if (spec) this.factorySyntax.indexLoads(path, root);
@@ -195,7 +196,7 @@ export class RubySpecRegistry {
         const example = spec && !receiver && exampleForBuilder(node);
         if (explicit || example && inExampleGroup(example)) {
           sites.push({kind: "factory", registry: explicit ?? "FactoryBot", key: name, reference: (explicit ? explicit + "." : "") + method + " " + args[0].text,
-            line: node.startPosition.row + 1, ...(explicit ? {} : {bareBuilder: method})});
+            line: node.startPosition.row + 1, ...(explicit ? {} : {bareBuilder: method}), ...(example && rubyCall(example)?.method === "set" ? {rspecSet: true} : {})});
         }
         return;
       }
@@ -221,6 +222,7 @@ export class RubySpecRegistry {
     for (const site of this.uses.get(path) ?? []) {
       const registry = site.registry;
       if (shadowed(path, registry)) continue;
+      if (site.rspecSet && !this.factorySyntax.setAvailable(path, hasRailsRoot)) continue;
       if (site.bareBuilder && (shadowed(path, "RSpec")
         || !this.factorySyntax.available(path, site.bareBuilder, hasRailsRoot))) continue;
       const names = site.kind === "factory_sequence" ? this.sequences : this.factories;
