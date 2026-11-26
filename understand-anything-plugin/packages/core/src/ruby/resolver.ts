@@ -1072,6 +1072,20 @@ export class RubyDependencyResolver {
     });
   }
 
+  /** Even a namespace wrapper can reopen its parent and redefine a selector.
+   * Following a boot-time helper requires a single declaration across the inventory. */
+  hasUniqueSingletonDefinition(call: RubyMethodCallFact): boolean {
+    const callee = call.callee;
+    if (!callee?.owner || callee.dispatch !== "singleton" || call.outcome !== "resolved") return false;
+    if (this.declarations.get(callee.owner)?.some(d => d.methods?.unavailableSingleton === "unknown"
+      || d.methods?.unavailableSingleton?.has(callee.name))) return false;
+    for (const [path, facts] of this.methodFacts) {
+      if (path !== call.target && facts.symbols.some(symbol =>
+        symbol.owner === callee.owner && symbol.dispatch === "singleton" && symbol.name === callee.name)) return false;
+    }
+    return true;
+  }
+
   getDependencies(path: string): DependencyFact[] {
     const cached = this.dependencyCache.get(path);
     if (cached) return cached;

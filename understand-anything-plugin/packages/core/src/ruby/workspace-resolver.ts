@@ -106,7 +106,7 @@ export class RubyWorkspaceDependencyResolver {
       const views = new RailsViewResolver([...(viewPaths.get(prefix) ?? [])], projectRoot, resolver, options.plugin);
       const schedules = resqueScheduleDependencies(schedulePaths.get(prefix) ?? [], projectRoot, resolver, options.plugin);
       const routeFiles = resolver.applicationRootKnown ? drawnRouteFiles(resolver.sources, options.plugin) : new Map<string, DependencyFact[]>();
-      const migrations = resolver.applicationRootKnown ? migrationDependencies(resolver.sources, options.plugin) : new Map<string, DependencyFact[]>();
+      const migrations = resolver.applicationRootKnown ? migrationDependencies(resolver, options.plugin) : new Map<string, DependencyFact[]>();
       const context = {prefix, resolver, views, schedules, routeFiles, migrations};
       this.projects.push(context);
       for (const path of schedules.keys()) this.owners.set(prefix + path, context);
