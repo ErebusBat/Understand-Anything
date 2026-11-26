@@ -34,6 +34,36 @@ function fixture(sources: Record<string, string>) {
 }
 
 describe("Ruby workspace contexts", () => {
+  it("follows literal draw calls through reachable mapper scopes within the owning application", () => {
+    const files = {
+      ...app,
+      "config/routes.rb": "Demo::Application.routes.draw { draw :accounts; draw name; other.draw :unused }",
+      "config/routes/accounts.rb": "constraints(Access.new) { scope :private do; draw 'nested/audit'; end }",
+      "config/routes/nested/audit.rb": "draw :accounts",
+      "config/routes/unused.rb": "draw :accounts",
+    };
+    const resolver = fixture({...nested("service/", files), ...nested("other/", files)}).resolve();
+    const reads = (p: string) => resolver.getDependencies("service/config/" + p)
+      .filter(f => f.kind === "file_read").map(f => f.target);
+    expect(reads("routes.rb")).toEqual(["service/config/routes/accounts.rb"]);
+    expect(reads("routes/accounts.rb")).toEqual(["service/config/routes/nested/audit.rb"]);
+    expect(reads("routes/nested/audit.rb")).toEqual(["service/config/routes/accounts.rb"]);
+    expect(reads("routes/unused.rb")).toEqual([]);
+  });
+
+  it("uses the directory read by a custom mapper and leaves dynamic overrides unresolved", () => {
+    const files = {
+      ...app, "config/routes.rb": "Rails.application.routes.draw { draw :audit }",
+      "config/routes/audit.rb": "", "config/sections/audit.rb": "",
+    };
+    const path = "config/initializers/router.rb";
+    const make = (body: string) => fixture({...files, [path]: "class ActionDispatch::Routing::Mapper; def draw(name); " +
+      body + "; end; end"}).resolve().getDependencies("config/routes.rb").filter(f => f.kind === "file_read");
+    expect(make('instance_eval(File.read(Rails.root.join("config/sections/#{name}.rb")))').map(f => f.target))
+      .toEqual(["config/sections/audit.rb"]);
+    expect(make('custom_router.draw(name)')).toEqual([]);
+  });
+
   it("keeps duplicate constants and routes local across sibling roots", () => {
     const f = fixture({
       ...nested("alpha/master/"), ...nested("beta/"),
