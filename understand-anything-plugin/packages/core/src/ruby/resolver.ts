@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import type { TreeSitterPlugin } from "../plugins/tree-sitter-plugin.js";
 import { rubyCall, rubyConstant, rubyLiteral, rubyOptions, rubySelfSingletonClass, rubyStatements, walkRuby, type RubyAstNode } from "./ast.js";
-import { classicRailsMajor, detectRailsApplication, initialRubyConfiguration, readRubyConfiguration, type RubyConfiguration } from "./config.js";
+import { classicCapableRailsMajor, detectRailsApplication, initialRubyConfiguration, readRubyConfiguration, type RubyConfiguration } from "./config.js";
 import { earlyInitializerMatcher } from "./initializer-glob.js";
 import { grapeDependencyArguments } from "./grape-api.js";
 import { rubyMethodEvidence } from "./singleton-methods.js";
@@ -168,7 +168,7 @@ export class RubyDependencyResolver {
           if (path === "config/application.rb") matchesEarlyInitializer = earlyInitializerMatcher(root);
           this.specRegistry.index(path, root);
           this.methodFacts.set(path, collectRubyMethodCalls(root));
-          if (path === "Gemfile") gemfileMajor = classicRailsMajor(root);
+          if (path === "Gemfile") gemfileMajor = classicCapableRailsMajor(root);
           if (!autoloadable) return {application: false, engines: false};
           let engines = false;
           walkRuby(root, node => {
@@ -222,7 +222,7 @@ export class RubyDependencyResolver {
     for (const [path, source] of configurationFiles) {
       if (early.has(path) || configPrefixes.some(prefix => path.startsWith(prefix + "initializers/"))) this.initializerPaths.add(path);
       plugin.withSyntaxTree(path, source, root => readRubyConfiguration(path, root, this.configuration, this.collectedDiagnostics, {
-        projectRoot, applicationRootKnown:this.applicationRootKnown, engineRoot:engineRoots.get(path), earlyInitializer: early.has(path),
+        projectRoot, applicationRootKnown:this.applicationRootKnown, engineRoot:engineRoots.get(path), earlyInitializer: early.has(path), railsMajor: classicMajor,
       }));
     }
     // A generator input can have a .rb suffix while containing unrendered
@@ -241,7 +241,7 @@ export class RubyDependencyResolver {
       this.facts.set(path, plugin.withSyntaxTree(path, source, root => this.extractFacts(path, root)));
     }
     const extractionDiagnostics = this.collectedDiagnostics.slice(configurationDiagnosticCount);
-    this.buildIndex(classicMajor !== undefined);
+    this.buildIndex(this.configuration.classicAutoloading);
     // The first index establishes lexical namespaces, implicit autoload parents,
     // and conflicting declarations before a relative qualified body is accepted.
     // Re-extraction also gives every reference the actual Ruby lexical nesting.
@@ -270,7 +270,7 @@ export class RubyDependencyResolver {
       for (const [path, source] of this.sources) {
         if (refresh.has(path)) this.facts.set(path, plugin.withSyntaxTree(path, source, root => this.extractFacts(path, root)));
       }
-      this.buildIndex(classicMajor !== undefined);
+      this.buildIndex(this.configuration.classicAutoloading);
     }
   }
 

@@ -7,6 +7,7 @@ import type { DependencyDiagnostic, RubyAutoloadRoot } from "./types.js";
 
 export interface RubyConfiguration {
   isRails: boolean;
+  classicAutoloading: boolean;
   roots: RubyAutoloadRoot[];
   ignored: string[];
   generatorTemplateRoots: string[];
@@ -28,10 +29,9 @@ export function detectRailsApplication(root: RubyAstNode): boolean {
   return found;
 }
 
-/** Before Rails 6, classic autoloading searched each configured root for a
- * missing constant. Accept only a direct Gemfile requirement that pins the
- * application to one of those major versions. */
-export function classicRailsMajor(root: RubyAstNode): number | undefined {
+/** Accept a single direct Gemfile requirement pinned to a Rails major that
+ * ships the classic loader. Rails 6 can switch modes during configuration. */
+export function classicCapableRailsMajor(root: RubyAstNode): number | undefined {
   let declarations = 0;
   let major: number | undefined;
   walkRuby(root, node => {
@@ -41,7 +41,7 @@ export function classicRailsMajor(root: RubyAstNode): number | undefined {
     const version = rubyLiteral(call.args[1]);
     if (node.parent?.type === "program" && !call.block && call.args.length === 2
       && call.args.every(arg => arg.type === "string") && typeof version === "string") {
-      const match = /^(?:(?:=|~>)\s*)?([3-5])(?:\.\d+)*$/.exec(version.trim());
+      const match = /^(?:(?:=|~>)\s*)?([3-6])(?:\.\d+)*$/.exec(version.trim());
       if (match) major = Number(match[1]);
     }
   });
@@ -61,7 +61,7 @@ export function initialRubyConfiguration(paths: string[], isRails: boolean, clas
     roots.add(`app/${match[1]}/concerns`);
   }
   return {
-    isRails,
+    isRails, classicAutoloading: classicMajor !== undefined,
     roots: [...roots].sort().map(path => ({path, provenance: "Rails conventional app directories", kind: "conventional"})),
     ignored: [], generatorTemplateRoots: [], inflections: new RubyInflections(), customViews: false, unsafe: false,
   };
@@ -79,7 +79,7 @@ function chain(node: RubyAstNode | null): string | null {
 
 const ROOT_KEYS = ["config.autoload_paths", "config.autoload_once_paths", "config.eager_load_paths"];
 interface RootPath { path: string; expanded?: boolean }
-interface ConfigurationContext { projectRoot: string; applicationRootKnown: boolean; engineRoot?: string; earlyInitializer: boolean }
+interface ConfigurationContext { projectRoot: string; applicationRootKnown: boolean; engineRoot?: string; earlyInitializer: boolean; railsMajor?: number }
 
 function rootBase(node: RubyAstNode | null, context: ConfigurationContext): string | null {
   const value = chain(node);
@@ -402,6 +402,32 @@ export function readRubyConfiguration(
     // Inspect the enclosing mutation, not its autoload_paths receiver again.
     const left = node.childForFieldName("left");
     const key = chain(left);
+    if (context.railsMajor === 6 && (key === "config.autoloader" || call?.method === "load_defaults"
+      && (receiver === "config" || receiver === "Rails.application.config"))) {
+      const scope = node.parent?.parent;
+      const direct = path === "config/application.rb" && node.parent?.type === "body_statement" && scope?.type === "class"
+        && rubyConstant(scope.childForFieldName("superclass")?.namedChildren[0])?.replace(/^::/, "") === "Rails::Application"
+        && withinStaticConfiguration(node);
+      if (direct && key === "config.autoloader" && node.type === "assignment") {
+        const choice = node.childForFieldName("right");
+        if (choice?.type === "simple_symbol" && [":classic", ":zeitwerk"].includes(choice.text)) {
+          config.classicAutoloading = choice.text === ":classic";
+          return false;
+        }
+      }
+      if (direct && call?.method === "load_defaults" && !call.block && call.args.length === 1) {
+        const arg = call.args[0];
+        const version = arg.type === "float" ? arg.text : arg.type === "string" ? rubyLiteral(arg) : null;
+        if (typeof version === "string" && /^(5\.[012]|6\.[01])$/.test(version)) {
+          // Rails 6 defaults opt into Zeitwerk on supported Ruby engines.
+          // An unknown engine cannot establish the classic-only lookup rules.
+          if (version.startsWith("6.")) config.classicAutoloading = false;
+          return false;
+        }
+      }
+      diagnose(node, "unsupported_autoload_config", "Rails loader selection requires unconditional literal application configuration");
+      return false;
+    }
     // This changes $LOAD_PATH exposure, not the Rails/Zeitwerk root set.
     // Explicit requires have their own resolver and are never inferred facts.
     if (key === "config.add_autoload_paths_to_load_path" && node.type === "assignment") return false;
