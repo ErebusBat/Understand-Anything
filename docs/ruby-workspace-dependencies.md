@@ -30,6 +30,26 @@ autoload roots leave the target unresolved.
 fall back to a sibling application even when that sibling has a unique matching
 class name. Symlinks must stay within both the workspace and the owning context.
 
+A literal `autoload :Client, "library/client"` in a module or class body can
+connect the declaration to the file Ruby will load. The extractor checks the
+application and bundle candidates and recognizes an earlier top-level
+`$LOAD_PATH << __dir__` or equivalent file-relative addition. Competing
+providers and unknown load-path mutations leave the autoload unresolved.
+
+The resolver follows literal Rails `draw` calls from the application's routes
+into reachable route files, including nested draws. These edges record which
+file the mapper reads. Controller resolution in a drawn file can also depend
+on the namespace at the draw site. For an explicit Grape mount, pragmatic mode
+can use a unique endpoint declaration and matching load path as evidence for
+an acronym spelling. Those edges carry `resolution: "inferred"`.
+
+Factory references can originate in RSpec examples, FactoryBot attribute
+blocks, callbacks, and named association declarations. RSpec instance builders
+need evidence that the suite loads FactoryBot's syntax methods. A
+`set(:record) { create(:record) }` example also needs evidence that the suite
+loads `rspec-set`. A memoized helper inside a child example group belongs to
+that group.
+
 Supported root expressions include literal paths/arrays, `%w`/`%W`, root joins,
 leading root interpolation, literal arrays mapped with `&Rails.root.method(:join)`,
 and local paths assigned once and used only for additive loader configuration.
@@ -106,7 +126,10 @@ root, Rails detection result, and blocked status. Rejected context roots appear 
 ## Completeness and upgrades
 
 A read or parse failure in a `.rb` file, or unsupported loader configuration,
-blocks inferred dependencies within its owning context. Ruby tasks, manifests
+normally blocks inferred dependencies within its owning context. Unrendered
+class or module names in explicitly configured generator templates can fail
+strict parsing while allowing inference elsewhere when the templates are
+outside configuration and autoload directories. Ruby tasks, manifests
 and binstubs can consume autoloaded constants. A failed parse in one of those
 consumers is reported against that file. Other application contexts can complete.
 Inspect `failures`, `dependencyDiagnostics`, and `dependencyContexts`; a completed
