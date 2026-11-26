@@ -84,6 +84,14 @@ pushing the array. When the mirror prefix and all additional paths are absent,
 either branch gives the same available roots. An existing prefix or unknown
 path expression keeps conditional lookup unresolved.
 
+In classic mode, Rails enumerates Ruby files under explicitly registered
+eager-load paths and requests each by its root-relative feature name. The
+resolver records that relationship from the registration line to each unique
+inventory match as inferred `rails_eager_load` evidence. It describes discovery
+when eager loading runs. Hidden files, symlinked paths, and competing matches
+are excluded. Rails 6 applications can retain classic mode or select Zeitwerk
+through application defaults or an explicit loader setting.
+
 An early Rails initializer may load inflection rules from a custom directory
 under `config/`. The resolver follows a single sorted literal Ruby glob when
 the initializer passes each match directly to `load_config_initializer` and

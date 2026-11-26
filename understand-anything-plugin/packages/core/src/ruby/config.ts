@@ -263,7 +263,7 @@ export function readRubyConfiguration(
     diagnostics.push({path, code, message, line: node.startPosition.row + 1});
     if (unsafe) config.unsafe = true;
   };
-  const addRoot = (root: RootPath, node: RubyAstNode, optional = false) => {
+  const addRoot = (root: RootPath, node: RubyAstNode, collection?: string | null, optional = false) => {
     const value = root.path;
     if (!value || value.startsWith("/") || value.includes("\\") || /^[a-z]:/i.test(value) || !root.expanded && value.split("/").includes("..")) {
       diagnose(node, "unsupported_root_path", `Autoload root is outside the supported relative path subset: ${value}`);
@@ -296,7 +296,8 @@ export function readRubyConfiguration(
       } else diagnose(node, "unsupported_root_path", `Cannot inspect autoload directory: ${normalized}`);
       return;
     }
-    config.roots.push({path: normalized, provenance: `${path}:${node.startPosition.row + 1}`, kind: "configured"});
+    config.roots.push({path: normalized, provenance: `${path}:${node.startPosition.row + 1}`, kind: "configured",
+      ...(collection === "config.eager_load_paths" && { eagerRegistration: { source: path, line: node.startPosition.row + 1 } })});
     return normalized;
   };
   let addedAutoloadPaths = false;
@@ -309,7 +310,7 @@ export function readRubyConfiguration(
   const addPaths = (values: (RootPath | null)[], node: RubyAstNode, collection: string | null) => {
     if (values.some(v => v === null)) diagnose(node, "unsupported_autoload_config", "Root expressions must be static literal paths, root joins/maps, immutable local paths, or File.expand_path with a known root/__FILE__ base");
     else for (const value of values) {
-      const added = addRoot(value!, node);
+      const added = addRoot(value!, node, collection);
       if (added && collection === "config.eager_load_paths") eager.add(added);
     }
   };
@@ -327,7 +328,7 @@ export function readRubyConfiguration(
           conditionalEagerEntries = true;
         } else {
           for (const source of [...eager]) {
-            const added = addRoot({path: posix.join(projection.prefix, source)}, projection.push, true);
+            const added = addRoot({path: posix.join(projection.prefix, source)}, projection.push, "config.eager_load_paths", true);
             if (added) eager.add(added);
           }
         }

@@ -734,6 +734,45 @@ describe("bounded Rails dependency resolver", () => {
     expect(resolver.configuration.unsafe).toBe(true);
   });
 
+  it("links a classic eager directory to unique visible Ruby features even without a matching constant", () => {
+    const f = setup({
+      Gemfile: "gem 'rails', '~> 5.2'",
+      "config/application.rb": `class Application < Rails::Application
+        config.autoload_paths << "on_demand"
+        config.eager_load_paths.push("extensions")
+      end`,
+      "extensions/scripts/register.rb": "register_callbacks",
+      "extensions/mixed_case.rb": "class MIXEDCase; end",
+      "extensions/conflict.rb": "class Conflict; end",
+      "on_demand/conflict.rb": "class Conflict; end",
+      "extensions/.hidden/lost.rb": "class Lost; end",
+      "extensions/.hidden.rb": "class Hidden; end",
+      "extensions/tasks.rake": "task :daily",
+      "extensions_extra/substring.rb": "class Substring; end",
+      "on_demand/only.rb": "class Only; end",
+    });
+    symlinkSync(join(f.root, "on_demand"), join(f.root, "extensions", "linked"));
+    const files = [...f.inventory, {path: "extensions/linked/only.rb", language: "ruby", fileCategory: "code"}];
+    const resolver = createRubyDependencyResolver({projectRoot: f.root, files, plugin});
+    const facts = resolver.getDependencies("config/application.rb").filter(f => f.kind === "rails_eager_load");
+    expect(facts.map(f => f.target)).toEqual(["extensions/mixed_case.rb", "extensions/scripts/register.rb"]);
+    expect(facts[0]).toMatchObject({line: 3, type: "depends_on", resolution: "inferred",
+      reference: "config.eager_load_paths (extensions)"});
+  });
+
+  it.each([
+    ["gem 'rails', '~> 7.0'", ""],
+    ["gem 'rails', '~> 6.0.3'", "config.load_defaults 6.0"],
+    ["", ""],
+  ])("requires evidence for classic eager loading", (gemfile, defaults) => {
+    const {resolver} = setup({
+      Gemfile: gemfile,
+      "config/application.rb": `class Application < Rails::Application; ${defaults}; config.eager_load_paths << 'extensions'; end`,
+      "extensions/register.rb": "register_callbacks",
+    });
+    expect(resolver.getDependencies("config/application.rb").filter(f => f.kind === "rails_eager_load")).toEqual([]);
+  });
+
   const mirror = `copies = config.eager_load_paths.each_with_object([]) do |original, result|
     copy = config.root.join('extensions', Pathname.new(original).relative_path_from(config.root))
     result << copy.to_s if copy.exist?
