@@ -231,6 +231,18 @@ describe("FactoryBot instance helpers", () => {
     expect(index({...suite, [spec]: suite[spec].replace("require 'spec_helper'", "")})).toEqual([]);
   });
 
+  it("recognizes unconditional syntax registration after RSpec settings and hooks", () => {
+    const setup = (before: string) => index({...suite, [wiring]:
+      `RSpec.configure do |config|
+        ${before}
+        config.include FactoryBot::Syntax::Methods
+      end`});
+    expect(setup("config.color = true; config.before { next unless enabled? }; config.include Other")).toHaveLength(2);
+    for (const before of ["config = Other", "next if disabled?", "config.option = (config = Other)"]) {
+      expect(setup(before)).toEqual([]);
+    }
+  });
+
   it("recognizes built-in shared example customization blocks as child example groups", () => {
     expect(index({...suite, [spec]: `require 'spec_helper'
       describe Item do
