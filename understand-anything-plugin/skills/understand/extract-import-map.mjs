@@ -1479,7 +1479,7 @@ export function resolveSwiftImport(rawImport, file, ctx) {
 // The general structure extractor drops the distinction between require and
 // require_relative. Inspect the actual call and its literal argument here.
 function parseRubyImports(plugin, path, content, railsRoot) {
-  if (!content.includes('require') && !content.includes('Dir')) return [];
+  if (!content.includes('require') && !content.includes('Dir') && !content.includes('autoload')) return [];
   return plugin.withSyntaxTree(path, content, root => collectRubyFileLoads(root, path, railsRoot));
 }
 
@@ -1490,7 +1490,7 @@ function parseRubyImports(plugin, path, content, railsRoot) {
  * For require: probe lib/<src>.rb, app/<src>.rb, <src>.rb within the owning
  * application, and eligible Bundler path-gem require_paths for that consumer.
  */
-export function resolveRubyImport({ kind, source }, file, ctx) {
+export function resolveRubyImport({ kind, source, loadPaths }, file, ctx) {
   if (!source || source.startsWith('/') || /^[a-z]:/i.test(source) || source.includes('\\')) return [];
   const importerDir = dirOf(toPosix(file.path));
   const withExt = source.endsWith('.rb') ? source : source + '.rb';
@@ -1517,6 +1517,12 @@ export function resolveRubyImport({ kind, source }, file, ctx) {
   const prefix = ctx.rubyRootPrefix ?? '';
   const probes = [`${prefix}lib/${withExt}`, `${prefix}app/${withExt}`, `${prefix}${withExt}`];
   let appTarget = probes.find(p => ctx.fileSet.has(p));
+  if (kind === 'autoload') {
+    const candidates = new Set([...probes, ...loadPaths.map(dir => posix.join(dir, withExt))]
+      .filter(p => ctx.fileSet.has(p) && ctx.rubyRootFor(p) === prefix));
+    if (candidates.size > 1) return [];
+    appTarget = candidates.values().next().value;
+  }
   // RSpec adds the project's spec directory to the load path. Restrict this
   // convention to explicit helper imports from that same suite.
   if (toPosix(file.path).startsWith(prefix + 'spec/') && /^(?:spec_helper|rails_helper)(?:\.rb)?$/.test(source)) {
