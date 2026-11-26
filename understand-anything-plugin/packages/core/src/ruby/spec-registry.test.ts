@@ -231,6 +231,20 @@ describe("FactoryBot instance helpers", () => {
     expect(index({...suite, [spec]: suite[spec].replace("require 'spec_helper'", "")})).toEqual([]);
   });
 
+  it("recognizes rspec-set example instances only in suites loading the extension", () => {
+    const files = {...suite, [spec]: "require 'spec_helper'\ndescribe Item do; set(:record) { create(:item) }; end"};
+    const helper = "spec/spec_helper.rb";
+    expect(index(files)).toEqual([]);
+    expect(index({...files, [helper]: "require 'rspec-set'\n" + files[helper]}).map(f => f.target)).toEqual([factory]);
+    expect(index({...files, [spec]: "require 'rspec-set'\n" + files[spec]}).map(f => f.target)).toEqual([factory]);
+    const bundled = {...files, Gemfile: "group :test do; gem 'rspec-set', '~> 0.1'; end",
+      "config/application.rb": "Bundler.require(:default, Rails.env)",
+      [helper]: files[helper] + "\nrequire File.expand_path('../config/environment', __dir__)"};
+    expect(index(bundled, true).map(f => f.target)).toEqual([factory]);
+    expect(index({...bundled, Gemfile: "gem 'rspec-set', require: false"}, true)).toEqual([]);
+    expect(index({...bundled, "spec/support/custom.rb": "def self.set(*args); end"}, true)).toEqual([]);
+  });
+
   it("recognizes unconditional syntax registration after RSpec settings and hooks", () => {
     const setup = (before: string) => index({...suite, [wiring]:
       `RSpec.configure do |config|

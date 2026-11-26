@@ -4,7 +4,7 @@ import { collectRubyFileLoads } from "./file-loads.js";
 
 const standardHelper = /^spec\/(?:rails|spec)_helper\.rb$/;
 const instanceBlocks = new Set(["let", "let!", "subject", "subject!", "it", "specify", "example", "before", "after", "around"]);
-const helperDeclarations = new Set(["let", "let!", "subject", "subject!", "define_method", "alias_method", "attr_reader", "attr_accessor"]);
+const helperDeclarations = new Set(["let", "let!", "subject", "subject!", "set", "define_method", "alias_method", "attr_reader", "attr_accessor"]);
 
 /** Only a block known to run with the example instance as self can use
  * FactoryBot's instance helpers. Unknown nested blocks can change self. */
@@ -14,7 +14,9 @@ export function exampleForBuilder(node: RubyAstNode): RubyAstNode | null {
     if (parent.type === "block" || parent.type === "do_block") {
       const owner = parent.parent;
       const call = rubyCall(owner);
-      return call && !call.receiver && instanceBlocks.has(call.method) ? owner : null;
+      const set = call?.method === "set" && call.args.length === 1 && call.args[0].type === "simple_symbol"
+        && !call.block?.childForFieldName("parameters");
+      return call && !call.receiver && (instanceBlocks.has(call.method) || set) ? owner : null;
     }
   }
   return null;
@@ -27,6 +29,45 @@ export class SpecFactorySyntax {
   private readonly loads = new Map<string, HelperLoads>();
   private readonly localShadows = new Map<string, Set<string>>();
   private readonly supportShadows = new Set<string>();
+
+  private bundledSet = false;
+  private loadsTestGroup = false;
+  private readonly setHelpers = new Set<string>();
+  private readonly environmentHelpers = new Set<string>();
+
+  indexSetBundle(path: string, root: RubyAstNode): void {
+    if (path === "Gemfile") {
+      const autoRequired = (node: RubyAstNode) => {
+        const gem = rubyCall(node);
+        return gem?.method === "gem" && !gem.receiver && !gem.block && rubyLiteral(gem.args[0]) === "rspec-set"
+          && gem.args.every(arg => arg.type === "string" && typeof rubyLiteral(arg) === "string");
+      };
+      for (const node of rubyStatements(root)) {
+        if (autoRequired(node)) this.bundledSet = true;
+        const group = rubyCall(node);
+        if (group?.method === "group" && !group.receiver && group.block && group.args.every(a => a.type === "simple_symbol")
+          && group.args.some(a => ["test", "default"].includes(String(rubyLiteral(a))))
+          && rubyStatements(group.block.childForFieldName("body")).some(autoRequired)) this.bundledSet = true;
+      }
+    } else if (path === "config/application.rb") {
+      this.loadsTestGroup = rubyStatements(root).some(node => {
+        const call = rubyCall(node);
+        return call?.method === "require" && rubyConstant(call.receiver)?.replace(/^::/, "") === "Bundler" && !call.block
+          && call.args.some(arg => {
+            const env = rubyCall(arg);
+            return env && ["env", "groups"].includes(env.method) && !env.args.length && !env.block
+              && rubyConstant(env.receiver)?.replace(/^::/, "") === "Rails";
+          });
+      });
+    }
+  }
+
+  setAvailable(path: string, hasRailsRoot: boolean): boolean {
+    if (this.supportShadows.has("set") || this.localShadows.get(path)?.has("set")) return false;
+    const loaded = (helper: string) => path === helper || this.loadsHelper(path, helper, hasRailsRoot);
+    return [...this.setHelpers].some(loaded) || hasRailsRoot && this.bundledSet && this.loadsTestGroup
+      && [...this.environmentHelpers].some(loaded);
+  }
 
   /** RSpec evaluates ERB in option files. Restrict this pass to complete,
    * common literal option lines; custom options can change the load path. */
@@ -52,12 +93,20 @@ export class SpecFactorySyntax {
       if (!call || call.receiver || call.block || !["require", "require_relative"].includes(call.method)) break;
       const name = rubyLiteral(call.args[0]);
       if (call.args.length !== 1 || call.args[0].type !== "string" || typeof name !== "string" || !/^[\w./-]+$/.test(name)) continue;
+      if (name === "rspec-set" && call.method === "require") this.setHelpers.add(path);
       const rubyPath = name.endsWith(".rb") ? name : name + ".rb";
       const target = call.method === "require_relative" ? posix.join(posix.dirname(path), rubyPath) : "spec/" + rubyPath;
       if (target.startsWith("spec/")) direct.add(target);
     }
     let supportGlob = false;
     if (standardHelper.test(path)) {
+      for (const statement of rubyStatements(root)) {
+        const call = rubyCall(statement);
+        if (call?.method !== "require" || call.receiver || call.block || call.args.length !== 1) continue;
+        if (call.args[0].type === "string" && rubyLiteral(call.args[0]) === "rspec-set") this.setHelpers.add(path);
+        if (collectRubyFileLoads(statement, path, ".").some(load => load.kind === "computed"
+          && /^config\/environment(?:\.rb)?$/.test(load.source))) this.environmentHelpers.add(path);
+      }
       const globLines = new Set(collectRubyFileLoads(root, path, ".")
         .filter(load => load.kind === "require_glob" && load.source === "spec/support/**/*.rb")
         .map(load => "line" in load ? load.line : 0));
@@ -88,7 +137,7 @@ export class SpecFactorySyntax {
     if (call && helperDeclarations.has(call.method)) {
       names = (call.method.startsWith("attr_") ? call.args : call.args.slice(0, 1)).map(rubyLiteral);
     }
-    for (const name of names) if (typeof name === "string" && builders.has(name)) this.indexShadow(path, name);
+    for (const name of names) if (typeof name === "string" && (builders.has(name) || name === "set")) this.indexShadow(path, name);
     if (call?.method !== "configure" || rubyConstant(call.receiver)?.replace(/^::/, "") !== "RSpec"
       || node.parent?.type !== "program" || !call.block || call.args.length) return;
     const params = rubyStatements(call.block.childForFieldName("parameters"));
