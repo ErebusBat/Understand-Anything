@@ -9,6 +9,7 @@ export interface RubyConfiguration {
   isRails: boolean;
   roots: RubyAutoloadRoot[];
   ignored: string[];
+  generatorTemplateRoots: string[];
   inflections: RubyInflections;
   unsafe: boolean;
 }
@@ -61,7 +62,7 @@ export function initialRubyConfiguration(paths: string[], isRails: boolean, clas
   return {
     isRails,
     roots: [...roots].sort().map(path => ({path, provenance: "Rails conventional app directories", kind: "conventional"})),
-    ignored: [], inflections: new RubyInflections(), unsafe: false,
+    ignored: [], generatorTemplateRoots: [], inflections: new RubyInflections(), unsafe: false,
   };
 }
 
@@ -173,6 +174,12 @@ function withinStaticConfiguration(node: RubyAstNode): boolean {
   return inApplication;
 }
 
+function databasePathKey(node: RubyAstNode | null | undefined) {
+  if (node?.type === "element_reference" && node.namedChildren.length === 2
+    && chain(node.childForFieldName("object")) === "Rails.application.config.paths") return rubyLiteral(node.namedChildren[1]);
+  return undefined;
+}
+
 function isTopLevel(node: RubyAstNode): boolean {
   return node.parent?.type === "program";
 }
@@ -218,8 +225,23 @@ export function readRubyConfiguration(
     }
     config.roots.push({path: normalized, provenance: `${path}:${node.startPosition.row + 1}`, kind: "configured"});
   };
+  let addedAutoloadPaths = false;
+  const inLoaderConfiguration = (node: RubyAstNode) =>
+    (path === "config/application.rb" || context.engineRoot !== undefined && /(?:^|\/)engine\.rb$/.test(path))
+    && withinStaticConfiguration(node);
+  const addPaths = (values: (RootPath | null)[], node: RubyAstNode) => {
+    if (values.some(v => v === null)) diagnose(node, "unsupported_autoload_config", "Root expressions must be static literal paths, root joins/maps, immutable local paths, or File.expand_path with a known root/__FILE__ base");
+    else for (const value of values) addRoot(value!, node);
+  };
   walkRuby(root, node => {
     const call = rubyCall(node);
+    const receiver = chain(call?.receiver ?? null);
+    if (call?.method === "push" && receiver === "config.generators.templates" && inLoaderConfiguration(node) && !call.block) {
+      for (const arg of call.args) {
+        const value = rootExpression(arg, path, context, false)?.path;
+        if (value && !isAbsolute(value) && !value.split("/").includes("..")) config.generatorTemplateRoots.push(posix.normalize(value));
+      }
+    }
     // Inflections have a known global context only in an unconditional,
     // top-level English inflections block in config/initializers.
     if (call?.method === "inflections" && chain(call.receiver)?.replace(/^::/, "") === "ActiveSupport::Inflector") {
@@ -239,7 +261,7 @@ export function readRubyConfiguration(
           config.inflections.acronyms.set(values[0].toLowerCase(), values[0]);
         } else if (supported && rule!.method === "irregular" && values.length === 2 && values.every(v => typeof v === "string" && /^[a-z]+$/.test(v))) {
           config.inflections.addIrregular(values[0] as string, values[1] as string);
-        } else if (supported && rule!.method === "uncountable" && values.length && values.flat().every(v => typeof v === "string" && /^[a-z]+$/.test(v))) {
+        } else if (supported && rule!.method === "uncountable" && values.length && values.flat().every(v => typeof v === "string" && /^[a-z]+(?:_[a-z]+)*$/.test(v))) {
           for (const v of values.flat()) config.inflections.uncountable.add(v as string);
         } else {
           supported = false;
@@ -276,16 +298,30 @@ export function readRubyConfiguration(
       diagnose(node, "unsupported_autoload_config", "Custom Rails paths and loader mode changes are unsupported");
       return false;
     }
+    if (call?.method === "push" && ROOT_KEYS.includes(receiver ?? "")) {
+      if (!inLoaderConfiguration(node) || call.block) {
+        diagnose(node, "unsupported_autoload_config", "Loader paths can only be pushed in unconditional application/engine configuration");
+      } else {
+        addPaths(call.args.flatMap(arg => arg.type === "splat_argument" && arg.namedChildren.length === 1
+          ? rootArray(arg.namedChildren[0], path, context) : [rootExpression(arg, path, context)]), node);
+        if (receiver === "config.autoload_paths") addedAutoloadPaths = true;
+      }
+      return false;
+    }
     if (ROOT_KEYS.includes(key ?? "")) {
       const operator = node.childForFieldName("operator")?.text;
       const right = node.childForFieldName("right");
-      if (!(path === "config/application.rb" || context.engineRoot !== undefined && /(?:^|\/)engine\.rb$/.test(path)) || !withinStaticConfiguration(node) || !right || !["<<", "+="].includes(operator ?? "")) {
+      // Eager paths already participate in the union of inferred roots. A copy
+      // is neutral only when it cannot discard earlier custom autoload paths.
+      if (inLoaderConfiguration(node) && key === "config.autoload_paths" && node.type === "assignment"
+        && !addedAutoloadPaths && chain(right) === "config.eager_load_paths.dup") return false;
+      if (!inLoaderConfiguration(node) || !right || !["<<", "+="].includes(operator ?? "")) {
         diagnose(node, "unsupported_autoload_config", "Only unconditional application/engine config << and += root additions are supported");
         return false;
       }
       const values = operator === "<<" ? [rootExpression(right, path, context)] : rootArray(right, path, context);
-      if (values.some(v => v === null)) diagnose(node, "unsupported_autoload_config", "Root expressions must be static literal paths, root joins/maps, immutable local paths, or File.expand_path with a known root/__FILE__ base");
-      else for (const value of values) addRoot(value!, node);
+      addPaths(values, node);
+      if (key === "config.autoload_paths") addedAutoloadPaths = true;
       return false;
     }
     if (call && ["autoload_lib", "autoload_lib_once"].includes(call.method) && chain(call.receiver) === "config") {
@@ -321,7 +357,17 @@ export function readRubyConfiguration(
       if (receiver?.type === "element_reference" && chain(receiver.childForFieldName("object")) === "config.paths"
         && receiver.namedChildren.length === 2 && rubyLiteral(receiver.namedChildren[1]) === "log") return false;
     }
-    if (call && /(?:autoload_paths|autoload_once_paths|eager_load_paths|autoload_lib|autoloaders|inflector|config\.paths)/.test(chain(node) ?? node.childForFieldName("receiver")?.text ?? "")) {
+    // Rails' database and migration path entries do not load source. Inspect
+    // the block and appended expression normally: either can alter loaders.
+    if (node.type === "element_reference") {
+      const key = databasePathKey(node);
+      const parent = node.parent;
+      if (key === "db" && rubyCall(parent)?.method === "each" && parent?.childForFieldName("receiver")?.id === node.id) return false;
+      if (key === "db/migrate" && parent?.type === "binary" && parent.childForFieldName("left")?.id === node.id
+        && parent.childForFieldName("operator")?.text === "<<") return false;
+    }
+    const enumeratesDbPaths = call?.method === "each" && databasePathKey(call.receiver) === "db";
+    if (call && !enumeratesDbPaths && /(?:autoload_paths|autoload_once_paths|eager_load_paths|autoload_lib|autoloaders|inflector|config\.paths)/.test(chain(node) ?? node.childForFieldName("receiver")?.text ?? "")) {
       diagnose(node, "unsupported_autoload_config", "Loader customization or dynamic root configuration is unsupported");
       return false;
     }

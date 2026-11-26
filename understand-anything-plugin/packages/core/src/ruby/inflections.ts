@@ -56,7 +56,7 @@ export class RubyInflections {
     if (!match) return null;
     const prefix = match[1] ?? "";
     const word = match[2];
-    if (this.uncountable.has(word)) return value;
+    if (this.uncountable.has(value.split("/").at(-1)!) || this.uncountable.has(word)) return value;
     for (const [one, many] of [...this.customIrregular, ...this.irregular]) {
       if (word === one || word === many) return prefix + (plural ? many : one);
     }
