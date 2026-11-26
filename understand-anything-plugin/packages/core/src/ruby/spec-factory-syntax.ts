@@ -1,5 +1,6 @@
 import { posix } from "node:path";
 import { rubyCall, rubyConstant, rubyLiteral, rubyStatements, walkRuby, type RubyAstNode } from "./ast.js";
+import { blockOwner, inExampleGroup } from "./rspec-groups.js";
 import { collectRubyFileLoads } from "./file-loads.js";
 
 const standardHelper = /^spec\/(?:rails|spec)_helper\.rb$/;
@@ -20,6 +21,16 @@ export function exampleForBuilder(node: RubyAstNode): RubyAstNode | null {
     }
   }
   return null;
+}
+
+/** A nested RSpec example group owns its memoized helpers, including when
+ * declared by a shared example. Including the shared example in another file
+ * cannot install a child group's helper on the including parent group. */
+function nestedExampleHelper(node: RubyAstNode): boolean {
+  const declaration = rubyCall(node);
+  if (!declaration || declaration.receiver || !["let", "let!", "subject", "subject!"].includes(declaration.method)) return false;
+  const group = rubyCall(blockOwner(node));
+  return !!group && ["describe", "context"].includes(group.method) && inExampleGroup(node);
 }
 
 type HelperLoads = {direct: Set<string>; supportGlob: boolean};
@@ -122,11 +133,11 @@ export class SpecFactorySyntax {
     if (direct.size || supportGlob) this.loads.set(path, {direct, supportGlob});
   }
 
-  private indexShadow(path: string, name: string): void {
+  private indexShadow(path: string, name: string, node: RubyAstNode): void {
     const shadows = this.localShadows.get(path) ?? new Set<string>();
     shadows.add(name);
     this.localShadows.set(path, shadows);
-    if (path.startsWith("spec/support/") || standardHelper.test(path)) this.supportShadows.add(name);
+    if ((path.startsWith("spec/support/") || standardHelper.test(path)) && !nestedExampleHelper(node)) this.supportShadows.add(name);
   }
 
   inspect(path: string, node: RubyAstNode, builders: Set<string>): void {
@@ -137,7 +148,7 @@ export class SpecFactorySyntax {
     if (call && helperDeclarations.has(call.method)) {
       names = (call.method.startsWith("attr_") ? call.args : call.args.slice(0, 1)).map(rubyLiteral);
     }
-    for (const name of names) if (typeof name === "string" && (builders.has(name) || name === "set")) this.indexShadow(path, name);
+    for (const name of names) if (typeof name === "string" && (builders.has(name) || name === "set")) this.indexShadow(path, name, node);
     if (call?.method !== "configure" || rubyConstant(call.receiver)?.replace(/^::/, "") !== "RSpec"
       || node.parent?.type !== "program" || !call.block || call.args.length) return;
     const params = rubyStatements(call.block.childForFieldName("parameters"));
