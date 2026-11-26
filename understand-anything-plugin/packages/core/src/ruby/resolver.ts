@@ -848,7 +848,9 @@ export class RubyDependencyResolver {
     const providers = options.mixin ? this.declarations.get(reference) : undefined;
     const concern = providers?.length === 1 && providers[0].concernBase
       && this.lexicalName(providers[0].concernBase, [reference, ...providers[0].nesting]) === "ActiveSupport::Concern"
-      && !this.declarations.has("ActiveSupport::Concern") && !this.blockedPrefix("ActiveSupport::Concern");
+      && !this.bindings.has("ActiveSupport::Concern") && !this.blockedPrefix("ActiveSupport::Concern")
+      && (this.declarations.get("ActiveSupport::Concern") ?? [])
+        .every(d => d.kind === "module" && this.initializerPaths.has(d.path));
     const inferredMixin = !!options.mixin && (reference.includes("::") || concern);
     const uninspected = inferredMixin || options.macroTarget ? new Set<string>() : undefined;
     const ancestry = nesting[0] ? this.ancestorLookup(nesting[0], first, new Set(), locals, uninspected, required?.declaration) : "clear";
@@ -879,8 +881,13 @@ export class RubyDependencyResolver {
       const candidateTarget = ancestry === "unknown" && inferredMixin
         && !this.blockedPrefix(reference) && this.declarations.get(reference)?.every(d => d.kind === "module")
         ? this.exact(reference, options, undefined, locals)?.target : undefined;
+      // A controller explicitly mixing in a Rails controller concern supplies
+      // more evidence than an arbitrary module sharing a top-level name.
+      const controllerConcern = concern && !reference.includes("::") && options.path?.startsWith("app/controllers/")
+        && nesting[0]?.endsWith("Controller") && this.bindings.get(nesting[0])?.has(options.path)
+        && candidateTarget?.startsWith("app/controllers/concerns/");
       if (candidateTarget && candidateTarget !== options.path && mixinResolution === "pragmatic" && uninspected
-        && [...uninspected].every(base => base !== "<dynamic>" && !DEVISE_NAMESPACE.test(base))) {
+        && [...uninspected].every(base => base !== "<dynamic>" && (controllerConcern || !DEVISE_NAMESPACE.test(base)))) {
         return {target: candidateTarget, resolution: "inferred"};
       }
       this.addDiagnostic({
