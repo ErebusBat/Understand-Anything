@@ -91,11 +91,35 @@ export class SpecFactorySyntax {
     for (const name of names) if (typeof name === "string" && builders.has(name)) this.indexShadow(path, name);
     if (call?.method !== "configure" || rubyConstant(call.receiver)?.replace(/^::/, "") !== "RSpec"
       || node.parent?.type !== "program" || !call.block || call.args.length) return;
-    const [param] = rubyStatements(call.block.childForFieldName("parameters"));
-    const first = rubyCall(rubyStatements(call.block.childForFieldName("body"))[0]);
-    if (param?.type === "identifier" && first?.receiver?.type === "identifier" && first.receiver.text === param.text
-      && first.method === "include" && !first.block && first.args.length === 1
-      && rubyConstant(first.args[0])?.replace(/^::/, "") === "FactoryBot::Syntax::Methods") this.wiring.add(path);
+    const params = rubyStatements(call.block.childForFieldName("parameters"));
+    if (params.length !== 1 || params[0].type !== "identifier") return;
+    const config = params[0].text;
+    for (const statement of rubyStatements(call.block.childForFieldName("body"))) {
+      const setting = rubyCall(statement);
+      if (setting?.receiver?.type === "identifier" && setting.receiver.text === config
+        && setting.method === "include" && !setting.block && setting.args.length === 1
+        && rubyConstant(setting.args[0])?.replace(/^::/, "") === "FactoryBot::Syntax::Methods") {
+        this.wiring.add(path);
+        return;
+      }
+      // Traverse past ordinary configuration settings and registered hooks.
+      // A different statement could exit the block or rebind its parameter.
+      const receiver = (statement.type === "assignment" ? rubyCall(statement.childForFieldName("left")) : setting)?.receiver;
+      if (receiver?.type !== "identifier" || receiver.text !== config) return;
+      let unsafe = false;
+      walkRuby(statement, child => {
+        if (["assignment", "operator_assignment"].includes(child.type)
+          && child.childForFieldName("left")?.text === config) unsafe = true;
+        if (["return", "break", "next", "redo", "retry"].includes(child.type)) {
+          // A registered hook has its own control flow.
+          for (let scope = child.parent; scope && scope.id !== statement.id; scope = scope.parent) {
+            if (scope.type === "block" || scope.type === "do_block") return;
+          }
+          unsafe = true;
+        }
+      });
+      if (unsafe) return;
+    }
   }
 
   available(path: string, method: string, hasRailsRoot: boolean): boolean {
