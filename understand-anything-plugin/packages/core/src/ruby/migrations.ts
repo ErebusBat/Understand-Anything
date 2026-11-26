@@ -1,5 +1,7 @@
 import type { TreeSitterPlugin } from "../plugins/tree-sitter-plugin.js";
 import { rubyCall, rubyConstant, rubyLiteral, rubyStatements, walkRuby, type RubyAstNode } from "./ast.js";
+import type { RubyMethodSymbol } from "./method-calls.js";
+import type { RubyDependencyResolver } from "./resolver.js";
 import { databasePathKey } from "./config.js";
 import type { DependencyFact } from "./types.js";
 
@@ -32,6 +34,100 @@ function migratorPaths(node: RubyAstNode | null): boolean {
   const call = rubyCall(node);
   return call?.method === "migrations_paths" && !call.args.length && !call.block
     && rubyConstant(call.receiver)?.replace(/^::/, "") === "ActiveRecord::Migrator";
+}
+
+function registrationTarget(node: RubyAstNode, applicationConfig = false): RubyAstNode | null {
+  if (node.type !== "binary" || node.childForFieldName("operator")?.text !== "<<") return null;
+  const left = node.childForFieldName("left");
+  return databasePathKey(left, applicationConfig) === "db/migrate" || migratorPaths(left)
+    ? node.childForFieldName("right") : null;
+}
+
+/** A no-argument initializer call may enter this method with literal keyword
+ * defaults. Preserve an environment opt-out when the default enables it. */
+function helperGuard(node: RubyAstNode, defaults: Map<string, boolean>): string | null {
+  if (node.type !== "if_modifier" || node.childForFieldName("body")?.text !== "return") return null;
+  let condition = node.childForFieldName("condition");
+  if (condition?.type === "binary" && condition.childForFieldName("operator")?.text === "&&") {
+    const right = condition.childForFieldName("right");
+    const param = right?.childForFieldName("operand");
+    if (right?.type !== "unary" || right.childForFieldName("operator")?.text !== "!"
+      || param?.type !== "identifier" || defaults.get(param.text) !== false) return null;
+    condition = condition.childForFieldName("left");
+  }
+  if (condition?.type !== "element_reference" || rubyConstant(condition.childForFieldName("object")) !== "ENV"
+    || condition.namedChildren.length !== 2 || condition.namedChildren[1].type !== "string"
+    || typeof rubyLiteral(condition.namedChildren[1]) !== "string") return null;
+  return "unless " + condition.text;
+}
+
+/** Interpret the whole helper or discard it. Locals only survive the literal
+ * assignment and the optional idempotency check on that exact path. */
+function helperDirectories(file: string, method: RubyAstNode): Directory[] {
+  const defaults = new Map<string, boolean>();
+  for (const param of rubyStatements(method.childForFieldName("parameters"))) {
+    const value = rubyLiteral(param.childForFieldName("value")), name = param.childForFieldName("name");
+    if (param.type !== "keyword_parameter" || typeof value !== "boolean" || !name) return [];
+    defaults.set(name.text, value);
+  }
+  let guard = "";
+  let body = rubyStatements(method.childForFieldName("body"));
+  if (body[0]?.type === "if_modifier") {
+    const condition = helperGuard(body[0], defaults);
+    if (!condition) return [];
+    guard = condition;
+    body = body.slice(1);
+  }
+  let dbParam: string | undefined;
+  const loop = rubyCall(body[0]);
+  if (loop?.method === "each" && databasePathKey(loop.receiver) === "db" && !loop.args.length && loop.block) {
+    const params = rubyStatements(loop.block.childForFieldName("parameters"));
+    if (body.length !== 1 || params.length !== 1 || params[0].type !== "identifier") return [];
+    dbParam = params[0].text;
+    body = rubyStatements(loop.block.childForFieldName("body"));
+  }
+  let local: string | undefined, boundPath: string | null = null;
+  if (body[0]?.type === "assignment") {
+    const name = body[0].childForFieldName("left");
+    boundPath = migrationDirectory(body[0].childForFieldName("right"), dbParam);
+    if (name?.type !== "identifier" || !boundPath) return [];
+    local = name.text;
+    if (local === dbParam) dbParam = undefined;
+    body = body.slice(1);
+  }
+  let guardedCollection: string | undefined;
+  if (body[0]?.type === "unless") {
+    const check = rubyCall(body[0].childForFieldName("condition"));
+    if (body.length !== 1 || body[0].childForFieldName("alternative") || !local || check?.method !== "include?"
+      || check.block || check.args.length !== 1 || check.args[0].type !== "identifier" || check.args[0].text !== local
+      || databasePathKey(check.receiver) !== "db/migrate") return [];
+    guardedCollection = check.receiver!.text;
+    body = rubyStatements(body[0].childForFieldName("consequence"));
+  }
+  const directories = new Map<string, Directory>();
+  for (const node of body) {
+    const value = registrationTarget(node);
+    if (!value) return [];
+    const usesLocal = value.type === "identifier" && value.text === local;
+    const path = usesLocal ? boundPath : migrationDirectory(value, dbParam);
+    if (!path || guardedCollection && !usesLocal) return [];
+    if (!directories.has(path)) directories.set(path, {path, source: file, guard, line: node.startPosition.row + 1});
+  }
+  if (guardedCollection && !body.some(node => node.childForFieldName("left")?.text === guardedCollection)) return [];
+  return [...directories.values()];
+}
+
+function findHelperDirectories(root: RubyAstNode, file: string, callee: RubyMethodSymbol): Directory[] {
+  let directories: Directory[] = [];
+  walkRuby(root, node => {
+    if (node.startPosition.row + 1 > callee.line || node.endPosition.row + 1 < callee.line) return false;
+    if (["singleton_method", "method"].includes(node.type) && node.startPosition.row + 1 === callee.line
+      && node.startPosition.column + 1 === callee.column && node.childForFieldName("name")?.text === callee.name) {
+      directories = helperDirectories(file, node);
+      return false;
+    }
+  });
+  return directories;
 }
 
 function configuredDirectories(file: string, root: RubyAstNode): Directory[] | null {
@@ -68,10 +164,9 @@ function configuredDirectories(file: string, root: RubyAstNode): Directory[] | n
         const params = rubyStatements(call.block.childForFieldName("parameters"));
         if (params.length !== 1 || params[0].type !== "identifier") continue;
         read(call.block.childForFieldName("body"), guard, params[0].text);
-      } else if (node.type === "binary" && node.childForFieldName("operator")?.text === "<<") {
-        const left = node.childForFieldName("left");
-        if (pathKey(left) === "db/migrate" || migratorPaths(left)) {
-          let value = node.childForFieldName("right");
+      } else {
+        let value = registrationTarget(node, file === application);
+        if (value) {
           let bindingSite = node;
           if (value?.type === "identifier" && previous?.type === "assignment" && previous.childForFieldName("left")?.text === value.text) {
             value = previous.childForFieldName("right");
@@ -91,7 +186,8 @@ function configuredDirectories(file: string, root: RubyAstNode): Directory[] | n
 
 /** The registration site describes migration discovery. It does not imply a
  * migration was executed, or that one migration calls the next by version. */
-export function migrationDependencies(sources: Map<string, string>, plugin: TreeSitterPlugin): Map<string, DependencyFact[]> {
+export function migrationDependencies(resolver: RubyDependencyResolver, plugin: TreeSitterPlugin): Map<string, DependencyFact[]> {
+  const {sources} = resolver;
   const result = new Map<string, DependencyFact[]>();
   const application = "config/application.rb";
   const source = sources.get(application);
@@ -115,6 +211,28 @@ export function migrationDependencies(sources: Map<string, string>, plugin: Tree
     const configured = plugin.withSyntaxTree(file, text, root => configuredDirectories(file, root));
     if (!configured) return result;
     directories.push(...configured);
+  }
+  const visitedMethods = new Set<string>();
+  for (const [file, text] of sources) {
+    if (!file.startsWith("config/initializers/") || !file.endsWith(".rb") || resolver.inferenceBlocked) continue;
+    const calls = resolver.getMethodCalls(file).filter(call => call.outcome === "resolved" && !call.caller && call.callee
+      && call.target && /migrations_paths|db\/migrate/.test(sources.get(call.target) ?? ""));
+    if (!calls.length) continue;
+    const offsets = plugin.withSyntaxTree(file, text, root => new Set(rubyStatements(root).filter(node => {
+      const call = rubyCall(node);
+      return call && rubyConstant(call.receiver) && !call.args.length && !call.block;
+    }).map(node => node.startIndex)));
+    for (const call of calls) {
+      const {target, callee} = call;
+      if (!target || !callee || !offsets.has(call.offset)) continue;
+      const key = JSON.stringify([target, callee.line, callee.column]);
+      if (visitedMethods.has(key)) continue;
+      visitedMethods.add(key);
+      if (resolver.hasUniqueSingletonDefinition(call)) {
+        directories.push(...plugin.withSyntaxTree(target, sources.get(target)!, root =>
+          findHelperDirectories(root, target, callee)));
+      }
+    }
   }
   for (const directory of directories) {
     for (const target of candidates) {

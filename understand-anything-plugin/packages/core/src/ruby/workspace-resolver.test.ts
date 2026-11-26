@@ -59,6 +59,41 @@ describe("Ruby workspace contexts", () => {
     expect(facts(migration)).toEqual([]);
   });
 
+  it("follows a directly invoked, uniquely defined migration helper and retains its environment guard", () => {
+    const source = "app/services/registry.rb", init = "config/initializers/boot.rb";
+    const extra = "db/backfills/002_backfill.rb", standard = "db/migrate/001_setup.rb";
+    const method = `def self.prepare(always: false)
+  return if ENV["SKIP_BACKFILLS"] && !always
+  Rails.application.config.paths["db"].each do |base|
+    folder = Rails.root.join(base, "backfills").to_s
+    unless Rails.application.config.paths["db/migrate"].include? folder
+      Rails.application.config.paths["db/migrate"] << folder
+      ActiveRecord::Migrator.migrations_paths << folder
+    end
+  end
+end`;
+    const load = (caller: string, body = method, additions = {}) => fixture({
+      "config/application.rb": "require 'rails/all'\n" + application,
+      [source]: "module Registry\n" + body + "\nend", [init]: caller, [extra]: "", [standard]: "", ...additions,
+    }).resolve();
+    const facts = (resolver: ReturnType<typeof load>, file = source) =>
+      resolver.getDependencies(file).filter(f => f.kind === "rails_migration");
+    const resolver = load("Registry.prepare\nRegistry.prepare");
+    expect(resolver.getMethodCalls(init)).toContainEqual(expect.objectContaining({outcome: "resolved", target: source}));
+    expect(facts(resolver)).toEqual([{target: extra, type: "depends_on", kind: "rails_migration",
+      resolution: "inferred", reference: 'db/backfills unless ENV["SKIP_BACKFILLS"]', line: 7}]);
+    for (const unresolved of [load(""), load("Registry.prepare(always: value)"), load("Registry.prepare if ready"),
+      load("Registry.prepare", method.replace("    unless", "    folder.replace(other)\n    unless")),
+      load("Registry.prepare", method.replace("include? folder", "include? other")),
+      load("Registry.prepare", method.replace("always: false", "always: default")),
+      load("Registry.prepare", method.replace('"backfills"', '"../backfills"')),
+      load("Registry.prepare", method, {"app/services/registry/extension.rb":
+        "module Registry; def self.prepare; end; module Extension; end; end"})]) {
+      expect(facts(unresolved)).toEqual([]);
+      expect(facts(unresolved, "config/application.rb").map(f => f.target)).toEqual([standard]);
+    }
+  });
+
   it("keeps helper files, dynamic directories and replaced migration paths out of inferred membership", () => {
     const path = "config/application.rb", init = "config/initializers/paths.rb";
     const load = (prefix: string, setup: string) => fixture({
