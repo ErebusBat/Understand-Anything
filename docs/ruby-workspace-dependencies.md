@@ -78,10 +78,18 @@ can also mirror its eager paths under a literal subdirectory by collecting
 existing directories with `each_with_object([])` and immediately pushing the
 result. Competing declarations in the base and mirror stay ambiguous. A literal
 prepend to the task or view path preserves constant lookup. An existing prepended
-view directory suppresses conventional template matches.
+view directory suppresses conventional template matches. A direct application
+configuration branch can also collect a mirror and append literal paths before
+pushing the array. When the mirror prefix and all additional paths are absent,
+either branch gives the same available roots. An existing prefix or unknown
+path expression keeps conditional lookup unresolved.
 
-The resolver also accepts
-literal compound uncountables such as `project_statistics` in an inflections
+An early Rails initializer may load inflection rules from a custom directory
+under `config/`. The resolver follows a single sorted literal Ruby glob when
+the initializer passes each match directly to `load_config_initializer` and
+its declared boot phase precedes the conventional initializers.
+
+The resolver also accepts literal compound uncountables such as `project_statistics` in an inflections
 initializer.
 
 Read-only `config.paths['log']` access does not customize loading. Literal
