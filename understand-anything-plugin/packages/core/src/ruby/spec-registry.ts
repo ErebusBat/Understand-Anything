@@ -45,6 +45,39 @@ function factoryDefinition(node: RubyAstNode): FactoryRegistry | undefined {
   }
 }
 
+// These proxy methods have their own DSL semantics. A bare attribute method
+// on the definition proxy can instead introduce an association or value block.
+const factoryDirectives = new Set(["factory", "trait", "transient", "ignore", "sequence", "association",
+  "add_attribute", "callback", "before", "after", "to_create", "skip_create", "initialize_with",
+  "modify", "send", "instance_eval", "instance_exec", "method_missing", "define_singleton_method"]);
+
+function enclosingFactory(node: RubyAstNode): FactoryRegistry | undefined {
+  const owner = blockOwner(node);
+  const call = rubyCall(owner);
+  return owner && call && !call.receiver && ["factory", "trait"].includes(call.method) ? factoryDefinition(owner) : undefined;
+}
+
+function factoryBuilderContext(node: RubyAstNode): FactoryRegistry | undefined {
+  const owner = blockOwner(node);
+  const call = rubyCall(owner);
+  if (!owner || !call || call.receiver) return;
+  const registry = enclosingFactory(owner);
+  if (!registry) return;
+  if (["before", "after"].includes(call.method) && call.args.length === 1 && call.args[0].type === "simple_symbol") return registry;
+  if (call.args.length || factoryDirectives.has(call.method) || call.block?.childForFieldName("parameters")) return;
+  // A named attribute can override a syntax method on the evaluator.
+  const builder = rubyCall(node)?.method;
+  const shadowsBuilder = rubyStatements(owner.parent).some(sibling => {
+    const attribute = rubyCall(sibling);
+    if (!attribute) return sibling.type === "identifier" && sibling.text === builder;
+    if (attribute.receiver) return false;
+    return attribute.method === builder || ["add_attribute", "association", "sequence"].includes(attribute.method)
+      && rubyLiteral(attribute.args[0]) === builder;
+  });
+  if (shadowsBuilder) return;
+  return registry;
+}
+
 type Site = {kind: "rspec_shared_group" | "factory" | "factory_association" | "factory_sequence"; registry: "RSpec" | FactoryRegistry; key: string; reference: string; line: number; bareBuilder?: string; rspecSet?: boolean};
 type Providers = Map<string, string | null>;
 
@@ -146,9 +179,17 @@ export class RubySpecRegistry {
       if (!call) return;
       if (spec) this.vcr.inspect(path, node, call);
       const {method, receiver, args} = call;
+      if (factoryFile && !receiver && !call.block && args.length && !factoryDirectives.has(method)
+        && ["hash", "pair"].includes(args[0].type)) {
+        const registry = enclosingFactory(node);
+        const options = rubyOptions(symbolOptions(args));
+        const factory = options?.get("factory");
+        const key = Array.isArray(factory) && factory.every(name => typeof name === "string") ? factory[0] : factory;
+        if (registry && typeof key === "string") sites.push({kind: "factory_association", registry, key,
+          line: node.startPosition.row + 1, reference: method + " factory: " + key});
+      }
       if (method === "association" && !receiver && !call.block && factoryFile) {
-        const owner = blockOwner(node), enclosing = rubyCall(owner);
-        const registry = owner && enclosing && !enclosing.receiver && ["factory", "trait"].includes(enclosing.method) && factoryDefinition(owner);
+        const registry = enclosingFactory(node);
         const name = rubyLiteral(args[0]), options = rubyOptions(symbolOptions(args.slice(1)));
         if (!registry || typeof name !== "string" || !options) return;
         const key = options.has("factory") ? options.get("factory") : name;
@@ -165,9 +206,10 @@ export class RubySpecRegistry {
         return;
       }
       if (method === "generate" && args.length === 1 && !call.block) {
-        const registry = factoryReceiver(receiver), name = rubyLiteral(args[0]);
+        const registry = factoryReceiver(receiver) ?? (!receiver && factoryFile ? factoryBuilderContext(node) : undefined);
+        const name = rubyLiteral(args[0]);
         if (registry && typeof name === "string") sites.push({kind: "factory_sequence", registry, key: name,
-          reference: registry + ".generate " + args[0].text, line: node.startPosition.row + 1});
+          reference: (receiver ? registry + "." : "") + "generate " + args[0].text, line: node.startPosition.row + 1});
         return;
       }
       if (factoryUses.has(method)) {
@@ -175,9 +217,10 @@ export class RubySpecRegistry {
         if (typeof name !== "string") return;
         const explicit = factoryReceiver(receiver);
         const example = spec && !receiver && exampleForBuilder(node);
-        if (explicit || example && inExampleGroup(example)) {
-          sites.push({kind: "factory", registry: explicit ?? "FactoryBot", key: name, reference: (explicit ? explicit + "." : "") + method + " " + args[0].text,
-            line: node.startPosition.row + 1, ...(explicit ? {} : {bareBuilder: method}), ...(example && rubyCall(example)?.method === "set" ? {rspecSet: true} : {})});
+        const definition = !receiver && factoryFile && factoryBuilderContext(node);
+        if (explicit || definition || example && inExampleGroup(example)) {
+          sites.push({kind: "factory", registry: explicit || definition || "FactoryBot", key: name, reference: (explicit ? explicit + "." : "") + method + " " + args[0].text,
+            line: node.startPosition.row + 1, ...(explicit || definition ? {} : {bareBuilder: method}), ...(example && rubyCall(example)?.method === "set" ? {rspecSet: true} : {})});
         }
         return;
       }
