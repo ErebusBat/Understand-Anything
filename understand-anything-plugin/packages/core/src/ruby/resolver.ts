@@ -3,6 +3,7 @@ import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import type { TreeSitterPlugin } from "../plugins/tree-sitter-plugin.js";
 import { rubyCall, rubyConstant, rubyLiteral, rubyOptions, rubySelfSingletonClass, rubyStatements, walkRuby, type RubyAstNode } from "./ast.js";
 import { classicCapableRailsMajor, detectRailsApplication, initialRubyConfiguration, readRubyConfiguration, type RubyConfiguration } from "./config.js";
+import { classicEagerLoadDependencies } from "./eager-load.js";
 import { earlyInitializerMatcher } from "./initializer-glob.js";
 import { grapeDependencyArguments } from "./grape-api.js";
 import { rubyMethodEvidence } from "./singleton-methods.js";
@@ -127,6 +128,7 @@ export class RubyDependencyResolver {
   private readonly consumerDeclarations = new Map<string, Map<string, Declaration[]>>();
   private readonly namespaces = new Set<string>();
   private readonly blocked = new Set<string>();
+  private readonly eagerLoads = new Map<string, DependencyFact[]>();
   private readonly dependencyCache = new Map<string, DependencyFact[]>();
   private readonly diagnosticKeys = new Set<string>();
   /** A null entry means the reflection is duplicate or is outside the static subset. */
@@ -149,6 +151,8 @@ export class RubyDependencyResolver {
       catch (error) { this.failures.push({path, stage: "ruby-file-read", message: errorMessage(error)}); }
     }
     const paths = [...new Set(options.files.filter(f => !defaultOptions.test(f.path) && (f.path.endsWith(".rb") || f.language === "ruby")).map(f => f.path))].sort(compare);
+    const symlinkedPaths = new Set<string>();
+    let boundary: string | undefined;
     const autoloadPaths = paths.filter(path => path.endsWith(".rb"));
     const trees = new Map<string, { application: boolean; engines: boolean }>();
     const failedTemplateCandidates: string[] = [];
@@ -157,8 +161,12 @@ export class RubyDependencyResolver {
     for (const path of paths) {
       const autoloadable = path.endsWith(".rb");
       let source: string;
-      try { source = readFileSync(safeRubySourcePath(projectRoot, path), "utf8"); }
-      catch (error) {
+      try {
+        const actual = safeRubySourcePath(projectRoot, path);
+        boundary ??= realpathSync(projectRoot);
+        if (actual !== resolve(boundary, path)) symlinkedPaths.add(path);
+        source = readFileSync(actual, "utf8");
+      } catch (error) {
         this.failures.push({path, stage: "ruby-file-read", message: errorMessage(error)});
         if (autoloadable) this.indexIncomplete = true;
         continue;
@@ -271,6 +279,9 @@ export class RubyDependencyResolver {
         if (refresh.has(path)) this.facts.set(path, plugin.withSyntaxTree(path, source, root => this.extractFacts(path, root)));
       }
       this.buildIndex(this.configuration.classicAutoloading);
+    }
+    if (this.configuration.classicAutoloading) {
+      this.eagerLoads = classicEagerLoadDependencies(this.configuration.roots, autoloadPaths, symlinkedPaths);
     }
   }
 
@@ -1098,7 +1109,8 @@ export class RubyDependencyResolver {
   getDependencies(path: string): DependencyFact[] {
     const cached = this.dependencyCache.get(path);
     if (cached) return cached;
-    const found: DependencyFact[] = this.inferenceBlocked ? [] : this.specRegistry.dependencies(path, this.applicationRootKnown);
+    const found: DependencyFact[] = this.inferenceBlocked ? [] : this.specRegistry.dependencies(path, this.applicationRootKnown)
+      .concat(this.eagerLoads.get(path) ?? []);
     for (const ref of this.facts.get(path)?.references ?? []) {
       if (ref.kind === "route" || ref.kind === "grape_helper") {
         const name = this.lexicalName(ref.reference, ref.nesting, this.consumerDeclarations.get(path));
