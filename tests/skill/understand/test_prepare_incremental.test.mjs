@@ -910,7 +910,7 @@ describe('Rails incremental dependency refresh', { timeout: 30_000 }, () => {
     expect(disabled.scan.importMap[manifest]).toEqual([]);
   });
 
-  it.each([undefined, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, RUBY_DEPENDENCY_RESOLVER_VERSION + 1])('migrates resolver version %s on an unchanged baseline, repeatably', version => {
+  it.each([undefined, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, RUBY_DEPENDENCY_RESOLVER_VERSION + 1])('migrates resolver version %s on an unchanged baseline, repeatably', version => {
     const f = railsFixture();
     const baseline = f.read('scan-result.json');
     baseline.dependencyResolverVersion = version;
