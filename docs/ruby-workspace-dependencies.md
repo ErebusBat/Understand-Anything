@@ -38,6 +38,13 @@ base. In a hosted engine, `root` and `config.root` refer to the engine while
 `Rails.root` refers to the application. An unknown standalone engine host remains
 unsupported. No Ruby or application configuration is executed.
 
+Legacy Rails applications can add eager-load roots with
+`config.eager_load_paths.push(*%W[...])` and copy them with
+`config.autoload_paths = config.eager_load_paths.dup`. The resolver recognizes
+this sequence when it can account for the paths in the copy. It also accepts
+literal compound uncountables such as `project_statistics` in an inflections
+initializer.
+
 Read-only `config.paths['log']` access does not customize loading. Literal
 `config.paths.add` file globs (`*.rb`, `**/*.rb`) without loading flags are
 recognized separately from autoload entries. Rails treats `autoload_paths`

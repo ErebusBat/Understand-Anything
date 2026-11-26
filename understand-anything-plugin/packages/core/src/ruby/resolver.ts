@@ -150,6 +150,7 @@ export class RubyDependencyResolver {
     const paths = [...new Set(options.files.filter(f => !defaultOptions.test(f.path) && (f.path.endsWith(".rb") || f.language === "ruby")).map(f => f.path))].sort(compare);
     const autoloadPaths = paths.filter(path => path.endsWith(".rb"));
     const trees = new Map<string, { application: boolean; engines: boolean }>();
+    const failedTemplateCandidates: string[] = [];
     let gemfileMajor: number | undefined;
     for (const path of paths) {
       const autoloadable = path.endsWith(".rb");
@@ -176,14 +177,18 @@ export class RubyDependencyResolver {
         this.sources.set(path, source);
       } catch (error) {
         this.failures.push({path, stage: "ruby-file-parse", message: errorMessage(error)});
-        if (autoloadable) this.indexIncomplete = true;
+        if (autoloadable && /^[ \t]*(?:class|module)[ \t]+<%=[^%\n]+%>/m.test(source)) failedTemplateCandidates.push(path);
+        else if (autoloadable) this.indexIncomplete = true;
       }
     }
     this.applicationRootKnown = trees.get("config/application.rb")?.application ?? false;
     this.isRails = this.applicationRootKnown || [...trees.values()].some(t => t.engines);
     const classicMajor = trees.get("config/application.rb")?.application ? gemfileMajor : undefined;
     this.configuration = initialRubyConfiguration(autoloadPaths, this.isRails, classicMajor);
-    if (!this.isRails) return;
+    if (!this.isRails) {
+      if (failedTemplateCandidates.length) this.indexIncomplete = true;
+      return;
+    }
     const engineConfigPrefixes = new Set<string>();
     const engineRoots = new Map<string, string>();
     for (const [path, detected] of trees) if (detected.engines) {
@@ -210,6 +215,14 @@ export class RubyDependencyResolver {
           projectRoot, applicationRootKnown:this.applicationRootKnown, engineRoot:engineRoots.get(path),
         }));
       }
+    }
+    // A generator input can have a .rb suffix while containing unrendered
+    // ERB. Only exempt explicitly configured template directories outside all
+    // autoload roots. Its per-file strict parse failure remains visible.
+    for (const path of failedTemplateCandidates) {
+      if (configPrefixes.some(prefix => path.startsWith(prefix))
+        || !this.configuration.generatorTemplateRoots.some(root => path.startsWith(root + "/"))
+        || this.configuration.roots.some(root => path.startsWith(root.path + "/"))) this.indexIncomplete = true;
     }
     // A failed parse/read can hide an alias, root override, or duplicate. Never
     // turn that incomplete inventory into confident dependency facts.

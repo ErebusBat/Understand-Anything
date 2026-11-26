@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { TreeSitterPlugin } from "../plugins/tree-sitter-plugin.js";
 import { builtinLanguageConfigs } from "../languages/index.js";
 import { createRubyDependencyResolver, type RubyDependencyResolver } from "./resolver.js";
+import { extractRailsRouteDependencies } from "./rails-routes.js";
 import { RubyInflections } from "./inflections.js";
 
 let plugin: TreeSitterPlugin;
@@ -659,6 +660,54 @@ describe("bounded Rails dependency resolver", () => {
     expect(resolver.configuration.unsafe).toBe(true);
   });
 
+  it("resolves controller routes with legacy Rails eager roots and generator inputs", () => {
+    const routes = "Rails.application.routes.draw { get '/autocomplete/projects' => 'autocomplete#projects' }";
+    const {resolver} = setup({
+      "config/application.rb": `class Application < Rails::Application
+        config.eager_load_paths.push(*%W[#{config.root}/lib #{config.root}/app/models/hooks])
+        config.autoload_paths = config.eager_load_paths.dup
+        config.generators.templates.push("#{config.root}/generator_templates")
+      end`,
+      "config/initializers/migrations.rb": `Rails.application.config.paths['db'].each do |path|
+        Rails.application.config.paths['db/migrate'] << Rails.root.join(path, 'post_migrate').to_s
+      end`,
+      "config/initializers/inflections.rb": "ActiveSupport::Inflector.inflections { |i| i.uncountable %w(award_emoji project_statistics) }",
+      "generator_templates/migration.rb": "class <%= migration_class_name %>; end",
+      "app/models/hooks/local_hook.rb": "class LocalHook; end",
+      "lib/reporter.rb": "class Reporter; end",
+      "app/controllers/autocomplete_controller.rb": "class AutocompleteController; def projects; end; end",
+      "config/routes.rb": routes,
+    });
+    expect(resolver.inferenceBlocked).toBe(false);
+    expect(resolver.failures).toEqual([expect.objectContaining({path: "generator_templates/migration.rb", stage: "ruby-file-parse"})]);
+    expect(resolver.resolveConstant("LocalHook")).toBe("app/models/hooks/local_hook.rb");
+    expect(resolver.resolveConstant("Reporter")).toBe("lib/reporter.rb");
+    expect(resolver.pluralize("award_emoji")).toBe("award_emoji");
+    expect(resolver.pluralize("emoji")).toBe("emojis");
+    expect(resolver.configuration.inflections.singularize("project_statistics")).toBe("project_statistics");
+    expect(extractRailsRouteDependencies({path: "config/routes.rb", source: routes, resolver, plugin}).dependencies)
+      .toEqual([expect.objectContaining({kind: "route", target: "app/controllers/autocomplete_controller.rb", reference: "autocomplete#projects"})]);
+  });
+
+  it.each([
+    ["generator_templates", "class Broken"],
+    ["lib", "class <%= name %>; end"],
+    ["config/initializers", "class <%= name %>; end"],
+    ["app/models", "class <%= name %>; end"],
+  ])("retains index failures for %s containing %s", (dir, source) => {
+    const {resolver} = setup({
+      "config/application.rb": `class Application < Rails::Application
+        config.generators.templates.push("#{config.root}/generator_templates", "#{config.root}/config", "#{config.root}/app/models")
+      end`,
+      [dir + "/broken.rb"]: source,
+    });
+    expect(resolver.inferenceBlocked).toBe(true);
+  });
+
+  it("keeps parse failures in ERB-looking files in non-Rails repositories", () => {
+    expect(setup({"template.rb": "class <%= name %>; end"}, false).resolver.inferenceBlocked).toBe(true);
+  });
+
   it("allows read-only logging paths without allowing path mutations", () => {
     const {resolver} = setup({
       "config/application.rb": `module Demo; class Application < Rails::Application
@@ -744,6 +793,13 @@ describe("bounded Rails dependency resolver", () => {
 
   it.each([
     "config.autoload_paths += Dir.glob('lib/*')",
+    "config.eager_load_paths.push(*dynamic_paths)",
+    "config.eager_load_paths.push('lib') if enabled?",
+    "config.autoload_paths << 'lib'; config.autoload_paths = config.eager_load_paths.dup",
+    "Rails.application.config.paths['db'].each { config.eager_load_paths.push(ENV['DIR']) }",
+    "Rails.application.config.paths['db/migrate'] << config.autoload_paths.clear",
+    "Rails.application.config.paths['db/migrate'].eager_load!",
+
     "config.autoload_paths = []",
     "config.autoload_paths.delete('app/models')",
     "config.autoload_paths << '../external'",
