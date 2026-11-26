@@ -287,6 +287,17 @@ describe("FactoryBot instance helpers", () => {
     expect(index({...files, "spec/spec_helper.rb": "if special?; " + glob + "; end"}, true)).toEqual([]);
   });
 
+  it("keeps a child example group's memoized helper local to the support file", () => {
+    const support = "spec/support/shared.rb";
+    const nested = "shared_examples 'editable' do; context 'draft' do; let(:build) { record }; end; end";
+    expect(index({...suite, [support]: nested}).map(f => f.reference)).toEqual(["build :item", "create :item"]);
+    expect(index({...suite, [support]: "custom_dsl { context('draft') { let(:build) { record } } }"})
+      .map(f => f.reference)).toEqual(["create :item"]);
+    // A helper directly on the shared group can affect the including group.
+    expect(index({...suite, [support]: "shared_examples('editable') { let(:build) { record } }"})
+      .map(f => f.reference)).toEqual(["create :item"]);
+  });
+
   it("suppresses locally defined builders and helpers that can shadow included methods", () => {
     expect(index({...suite, "spec/support/model_helpers.rb": "module Helpers; def build(name); end; end",
       [spec]: suite[spec].replace("before {", "let(:create) { service }\n before {"),
