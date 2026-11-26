@@ -47,7 +47,10 @@ When a Rails application explicitly loads Active Record, the resolver links
 the railtie registration in `config/application.rb` to numbered migration files
 under `db/migrate`. A supported literal migration-directory append in the
 application or an initializer links that registration to the files in its
-directory. For a conditional registration the evidence includes the guard.
+directory. A top-level initializer can also call a uniquely resolved singleton
+helper with no arguments. If the helper registers a static path, the discovery
+edges originate at its registration line. Supported environment opt-outs appear
+in the evidence, including those controlled by a defaulted boolean keyword.
 The `rails_migration` evidence describes discovery and carries the inferred
 resolution marker. It conveys no execution order or database deployment state.
 Database-specific paths supplied through YAML are outside this analysis.
