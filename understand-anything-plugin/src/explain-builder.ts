@@ -31,11 +31,19 @@ export function buildExplainContext(
 
   // Check for path:function format (e.g. "src/auth.ts:login")
   const colonIdx = path.lastIndexOf(":");
-  if (!targetNode && colonIdx > 0 && !path.includes("://")) {
-    const filePath = path.slice(0, colonIdx);
-    const funcName = path.slice(colonIdx + 1);
-    const symbols = (index.files.get(filePath) ?? []).filter((node) => node.name === funcName);
-    if (symbols.length === 1) targetNode = symbols[0];
+  // Ruby symbol names can contain namespace separators after the file path.
+  const rubySeparator = path.indexOf(".rb:");
+  const separator = rubySeparator >= 0 ? rubySeparator + 3 : colonIdx;
+  if (!targetNode && separator > 0 && !path.includes("://")) {
+    const filePath = path.slice(0, separator);
+    const funcName = path.slice(separator + 1);
+    const candidates = index.files.get(filePath) ?? [];
+    const exact = candidates.filter(n => n.name === funcName);
+    if (exact.length === 1) targetNode = exact[0];
+    if (!exact.length && filePath.endsWith(".rb")) {
+      const matches = candidates.filter(n => n.type === "function" && n.name.endsWith(`.${funcName}`));
+      if (matches.length === 1) targetNode = matches[0];
+    }
   }
 
   // Fall back to file path match
