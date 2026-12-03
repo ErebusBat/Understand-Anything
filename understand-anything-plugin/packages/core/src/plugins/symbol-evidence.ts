@@ -27,6 +27,10 @@ const ACCESSORS = new Set(["attr", "attr_reader", "attr_writer", "attr_accessor"
 const RUBY_INSTALLERS = new Set([...ACCESSORS, "define_method", "define_singleton_method", "alias_method"]);
 const EVALUATORS = new Set(["eval", "exec", "Function", "class_eval", "module_eval", "instance_eval",
   "class_exec", "module_exec", "instance_exec", "send", "public_send", "__send__"]);
+const RUBY_DISPATCHERS = new Set(["send", "public_send", "__send__"]);
+const RUBY_INDIRECT = ["method", "public_method", "instance_method", "public_instance_method", "singleton_method"];
+// Selectors whose direct call is itself recorded as evidence.
+const RUBY_DISPATCH_TARGETS = [...RUBY_INSTALLERS, ...EVALUATORS, ...RUBY_INDIRECT];
 const JS_INSTALLERS = new Set(["defineProperty", "defineProperties", "__defineGetter__", "__defineSetter__"]);
 const PY_INSTALLERS = new Set(["setattr", "__setattr__", "new_class"]);
 const JS_EVALUATORS = new Set(["eval", "Function"]);
@@ -44,6 +48,25 @@ function member(node: Node | null): { object: Node | null; name: string | null }
       name: literal(node.childForFieldName("index") ?? node.childForFieldName("subscript")) };
   }
   return null;
+}
+
+/** A Ruby dispatch is ordinary when it can only do what a direct call the
+ * evidence model already ignores could do: its selector's fixed text cannot
+ * spell an installer/evaluator, or nothing (no argument, no block) is passed
+ * for such a method to act on. Anything opaque stays a possibility. */
+function ordinaryRubyDispatch(call: Node, args: Node[]): boolean {
+  const selector = args[0];
+  if (!selector) return false;
+  if (args.length === 1 && !call.childForFieldName("block")
+    && !["splat_argument", "hash_splat_argument", "block_argument", "pair"].includes(selector.type)) return true;
+  const name = literal(selector);
+  if (name !== null) return !RUBY_DISPATCH_TARGETS.includes(name);
+  if (!["string", "delimited_symbol"].includes(selector.type) || !unescaped(selector.text)) return false;
+  const parts = selector.namedChildren.filter(child => !["string_start", "string_end"].includes(child.type));
+  if (!parts.length || parts.some(child => !["string_content", "interpolation"].includes(child.type))) return false;
+  const prefix = parts[0].type === "string_content" ? parts[0].text : "";
+  const suffix = parts.at(-1)!.type === "string_content" ? parts.at(-1)!.text : "";
+  return !RUBY_DISPATCH_TARGETS.some(target => target.startsWith(prefix) && target.endsWith(suffix));
 }
 
 /** One AST walk emits scoped possibilities, never file-wide text matches. */
@@ -213,7 +236,10 @@ export function collectSymbolEvidence(root: Node, structure: StructuralAnalysis,
         const name = literal(args[0]);
         if (name === null || RUBY_INSTALLERS.has(name)) add(node, method.includes("instance_method") ? UNKNOWN_SCOPE : boundOwner, null, "Indirect method installer");
       } else if (method && EVALUATORS.has(method)) {
-        consume(methodNode); add(node, UNKNOWN_SCOPE, null, "Dynamic dispatch or code evaluation", null);
+        consume(methodNode);
+        if (!RUBY_DISPATCHERS.has(method) || !ordinaryRubyDispatch(node, args)) {
+          add(node, UNKNOWN_SCOPE, null, "Dynamic dispatch or code evaluation", null);
+        }
       }
     }
     if ((isJS && node.type === "call_expression") || (isPython && node.type === "call")) {

@@ -33,6 +33,13 @@ export function nestedRubyClassName(node: Node | null, parentName: string): stri
 }
 
 export function declarationName(node: Node | null | undefined): string | null {
+  // Ruby `def name=(value)` and `def ==(other)` spell their method names with
+  // dedicated nodes. Both are fixed source spellings, not computed names.
+  if (node?.type === "setter") {
+    const name = identifier(node.childForFieldName("name"));
+    return name === null ? null : `${name}=`;
+  }
+  if (node?.type === "operator") return node.text;
   return identifier(node) ?? literal(node);
 }
 export function declarationKey(node: Node): Node | null {
