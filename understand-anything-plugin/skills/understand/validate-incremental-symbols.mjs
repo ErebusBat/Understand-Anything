@@ -210,6 +210,57 @@ function resolveSymbol(node, graph, symbols, language) {
   return candidates.length === 1 && candidates[0].owner !== null ? candidates[0] : null;
 }
 
+export function parseCoffeeRevision(core, path, content) {
+  return { coffee: new core.CoffeeScriptParser().analyzeFile(path, content), content };
+}
+
+// Prove removal of a concrete class-member declaration in a deletion-only edit.
+// CoffeeScript's structural extractor does not establish general absence.
+function removedCoffeeMethod(node, previous, current, base, head) {
+  if (!base?.coffee || !head?.coffee || symbolKind(node) !== 'callable'
+    || current.nodes.some(candidate => candidate.id === node.id)) return false;
+  const owners = classOwners(node, previous);
+  const candidates = base.coffee.functions.filter(fn => fn.owner && fn.name === node.name
+    && (owners.length ? owners.length === 1 && owners[0].name === fn.owner
+      : node.id.endsWith(`:${fn.owner}.${fn.name}`)));
+  if (candidates.length !== 1) return false;
+  const method = candidates[0];
+  if (!/^[A-Za-z_$][\w$]*$/.test(method.name) || head.content.includes(method.name)
+    || [base, head].some(rev => rev.coffee.classes.filter(cls => cls.name === method.owner).length !== 1)) return false;
+  const [start, end] = method.lineRange;
+  const remaining = base.content.split('\n').filter((_, i) => i + 1 < start || i + 1 > end);
+  let cursor = 0;
+  for (const line of head.content.split('\n')) {
+    while (cursor < remaining.length && remaining[cursor] !== line) cursor++;
+    if (cursor === remaining.length) return false;
+    cursor++;
+  }
+  return true;
+}
+
+// Older Ruby graphs can carry a location-suffixed duplicate of a method node
+// (`...:Owner.name:<line>:<column>`). The pair is one identity only when the
+// suffixed node provably describes the same source method as its canonical ID
+// and that method survives uniquely under the canonical ID. Graph names are
+// labels: the canonical node may spell the method with or without its owner.
+function legacyRubyAlias(old, descriptors, headSource, newSymbols, newMappings) {
+  if (old.kind !== 'callable' || !old.owner || descriptors.length !== 2) return null;
+  const same = symbol => symbol && symbolKey(symbol) === symbolKey(old);
+  const targets = newSymbols.filter((_, index) => same(newMappings[index]));
+  if (targets.length !== 1 || headSource.filter(same).length !== 1) return null;
+  const names = [old.name, `${old.owner}.${old.name}`].map(name => qualifiedName(name));
+  return descriptors.find(alias => {
+    const canonical = descriptors.find(item => item !== alias);
+    const location = /:(\d+):([1-9]\d*)$/.exec(alias.id);
+    return location && alias.id.slice(0, location.index) === canonical.id
+      && Number(location[1]) === old.lineRange[0]
+      && JSON.stringify(alias.lineRange) === JSON.stringify(old.lineRange)
+      && names.includes(qualifiedName(canonical.name, 'ruby'))
+      && !newSymbols.some(item => item.id === alias.id)
+      && targets[0].id === canonical.id;
+  }) ?? null;
+}
+
 export function compareFileSymbols(previous, current, baseEvidence, headEvidence, sameRevision = false) {
   const oldSymbols = previous.nodes.filter(symbolKind);
   const newSymbols = current.nodes.filter(symbolKind);
@@ -225,7 +276,10 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
     if (hasPreservedIdentity(node, previous, current, sameRevision)) continue;
     const entry = { id: node.id, name: node.name, type: node.type, status: 'unknown', reason: '' };
     const old = oldMappings[index];
-    if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded' && !evidenceValid) {
+    if (removedCoffeeMethod(node, previous, current, baseEvidence, headEvidence)) {
+      entry.status = 'deleted';
+      entry.reason = 'The edit removes the complete CoffeeScript class method declaration and only deletes lines';
+    } else if (baseEvidence?.status === 'succeeded' && headEvidence?.status === 'succeeded' && !evidenceValid) {
       entry.reason = 'Strict parser lacks valid scoped symbol evidence; rebuild the core package';
     } else if (!old || baseEvidence?.status !== 'succeeded' || headEvidence?.status !== 'succeeded') {
       entry.reason = 'Old symbol cannot be mapped uniquely, or source parsing is unavailable/failed';
@@ -234,12 +288,18 @@ export function compareFileSymbols(previous, current, baseEvidence, headEvidence
     } else if ([old.name, old.owner].some(name => name.includes('\\') || name.includes('`') || name.startsWith('@')
       || name.startsWith('r#') || name.normalize('NFKC') !== name)) {
       entry.reason = 'Old source spelling does not establish a stable name or owner';
-    } else if (oldMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old)).length !== 1
-      || baseSource.filter(symbol => symbolKey(symbol) === symbolKey(old)).length !== 1) {
+    } else if (baseSource.filter(symbol => symbolKey(symbol) === symbolKey(old)).length !== 1) {
       entry.reason = 'Old source identity or graph binding is ambiguous';
     } else {
       const matches = headSource.filter(symbol => symbolKey(symbol) === symbolKey(old));
       const graphMatches = newMappings.filter(symbol => symbol && symbolKey(symbol) === symbolKey(old));
+      const descriptors = oldSymbols.filter((_, i) => oldMappings[i] && symbolKey(oldMappings[i]) === symbolKey(old));
+      if (descriptors.length !== 1 && !(baseEvidence.language === 'ruby' && headEvidence.language === 'ruby'
+        && legacyRubyAlias(old, descriptors, headSource, newSymbols, newMappings))) {
+        entry.reason = 'Old graph binding is ambiguous';
+        missing.push(entry);
+        continue;
+      }
       if (ambiguousOwner(old, baseSource) || matches.some(symbol => ambiguousOwner(symbol, headSource))) {
         entry.reason = 'Source contains ambiguous same-name declaring classes';
         missing.push(entry);
@@ -338,6 +398,16 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
     if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) throw new Error('Invalid assembled graph');
     report.graphHash = createHash('sha256').update(JSON.stringify(graph)).digest('hex');
     let parser;
+    const parseSource = async (path, content) => {
+      if (/\.coffee$/i.test(path)) {
+        return parseCoffeeRevision(core, path, content);
+      }
+      if (/\.(?:sh|bash)$/i.test(path)) {
+        const { strictShellSymbols } = await import('./strict-shell-symbols.mjs');
+        return strictShellSymbols(content);
+      }
+      return parser.analyzeFileStrict(path, content);
+    };
     const evidenceByPath = new Map();
     const parseHead = async path => {
       if (evidenceByPath.get(path)?.head) return evidenceByPath.get(path).head;
@@ -347,7 +417,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       }
       // :./ keeps git-show relative to projectRoot, including monorepo subdirectories.
       const headContent = git(projectRoot, ['show', `${plan.headCommit}:./${path}`]);
-      const evidence = { head: parser.analyzeFileStrict(path, headContent) };
+      const evidence = { head: await parseSource(path, headContent) };
       evidenceByPath.set(path, evidence);
       return evidence.head;
     };
@@ -356,7 +426,7 @@ export async function validateIncrementalSymbols(projectRoot, { graph, intermedi
       const evidence = evidenceByPath.get(path);
       if (!evidence.base) {
         const oldContent = git(projectRoot, ['show', `${plan.baseCommit}:./${path}`]);
-        evidence.base = parser.analyzeFileStrict(path, oldContent);
+        evidence.base = await parseSource(path, oldContent);
       }
       return evidence;
     };

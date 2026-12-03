@@ -11,7 +11,9 @@
   "dependencies": {
     "@understand-anything/core": "workspace:*",
     "graphology": "~0.26.0",
-    "graphology-communities-louvain": "^2.0.2"
+    "graphology-communities-louvain": "^2.0.2",
+    "tree-sitter-bash": "0.25.1",
+    "web-tree-sitter": "^0.26.8"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

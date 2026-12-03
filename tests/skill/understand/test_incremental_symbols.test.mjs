@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { TreeSitterPlugin, builtinLanguageConfigs } from '../../../understand-anything-plugin/packages/core/dist/index.js';
-import { compareFileSymbols } from '../../../understand-anything-plugin/skills/understand/validate-incremental-symbols.mjs';
+import { CoffeeScriptParser, TreeSitterPlugin, builtinLanguageConfigs } from '../../../understand-anything-plugin/packages/core/dist/index.js';
+import { compareFileSymbols, parseCoffeeRevision } from '../../../understand-anything-plugin/skills/understand/validate-incremental-symbols.mjs';
 
 let parser;
 beforeAll(async () => {
@@ -250,5 +250,96 @@ describe('incremental symbol matching', () => {
     const result = compare([node('A.run')], [],
       'class A { run() {} run(n: number) {} }', 'class A { keep() {} }');
     expect(result.missing[0].status).toBe('unknown');
+  });
+});
+
+describe('strict shell identity', () => {
+  it('matches top-level declarations across edits and keeps omissions visible', async () => {
+    const { strictShellSymbols } = await import('../../../understand-anything-plugin/skills/understand/strict-shell-symbols.mjs');
+    const old = await strictShellSymbols('run() { :; }');
+    const head = await strictShellSymbols("cat <<'EOF2'\nfake() { :; }\nEOF2\nfunction run { echo ok; }");
+    const prior = graph([node('run')]);
+    expect(head.symbolEvidence.functions.map(fn => fn.name)).toEqual(['run']);
+    expect(compareFileSymbols(prior, prior, old, head).missing).toEqual([]);
+    expect(compareFileSymbols(prior, graph([]), old, head).missing[0].status).toBe('still-present');
+    const removed = await strictShellSymbols('other() { :; }');
+    expect(compareFileSymbols(prior, graph([]), old, removed).missing[0].status).toBe('unknown');
+    const nested = await strictShellSymbols('run() { :; }; outer() { run() { :; }; }');
+    expect(compareFileSymbols(prior, prior, old, nested).missing[0].status).toBe('unknown');
+    expect((await strictShellSymbols('run() {')).status).toBe('failed');
+  });
+});
+
+describe('CoffeeScript class method removal', () => {
+  const path = 'view.js.coffee';
+  const method = { id: `function:${path}:Edit.remove`, name: 'remove', type: 'function', filePath: path };
+  const base = 'class Edit\n  keep: -> 1\n  remove: -> 2\n';
+  const head = 'class Edit\n  keep: -> 1\n';
+  const compare = (before, after, nodes = []) => compareFileSymbols(
+    graph([method]), graph(nodes), parseCoffeeRevision({ CoffeeScriptParser }, path, before),
+    parseCoffeeRevision({ CoffeeScriptParser }, path, after),
+  ).missing[0]?.status;
+  it('verifies a complete method removal in a deletion-only edit', () => {
+    expect(compare(base, head)).toBe('deleted');
+  });
+  it('keeps unresolved omissions, additions, parse failures, and duplicate owners blocked', () => {
+    expect(compare(base, base)).toBe('unknown');
+    expect(compare(base, head + '  extra: -> 3\n')).toBe('unknown');
+    expect(compare(base, 'class (')).toBe('unknown');
+    expect(compare(base + head, head)).toBe('unknown');
+    expect(compare(base, head, [{ ...method, name: 'keep' }])).toBe('unknown');
+  });
+});
+
+it('binds a location-suffixed Ruby alias only to its surviving unique method', () => {
+  const filePath = 'app/items.rb';
+  const canonical = { filePath, type: 'function', name: 'edit', id: `function:${filePath}:Items.edit` };
+  const alias = { ...canonical, id: canonical.id + ':2:3', name: 'Items.edit', lineRange: [2, 3] };
+  const source = 'class Items\n  def edit\n  end\nend\n';
+  const verify = (descriptor, head = source, nodes = [canonical]) => compareFileSymbols(
+    graph([canonical, descriptor]), graph(nodes),
+    parser.analyzeFileStrict(filePath, source), parser.analyzeFileStrict(filePath, head),
+  );
+  expect(verify(alias).replacements).toEqual([{ oldId: alias.id, newId: canonical.id }]);
+  expect(verify({ ...alias, id: canonical.id + ':1:3' }).missing[0].status).toBe('unknown');
+  expect(verify(alias, source + source).missing.some(entry => entry.status === 'unknown')).toBe(true);
+  expect(verify(alias, source, []).missing.every(entry => entry.status === 'unknown')).toBe(true);
+});
+
+it('binds a Ruby alias pair whose canonical node label is owner-qualified and was relabelled', () => {
+  const filePath = 'app/items.rb';
+  const id = `function:${filePath}:Items.edit?`;
+  const owner = { filePath, type: 'class', name: 'Items', id: `class:${filePath}:Items` };
+  const canonical = { filePath, type: 'function', name: 'Items.edit?', id, lineRange: [1, 2] };
+  const alias = { ...canonical, id: `${id}:2:3`, lineRange: [2, 3] };
+  const source = 'class Items\n  def edit?\n  end\nend\n';
+  const owned = (nodes, ids) => ({ filePath, nodes: [owner, ...nodes],
+    edges: ids.map(target => ({ source: owner.id, target, type: 'contains' })) });
+  const verify = (nodes, head = source) => compareFileSymbols(
+    owned([canonical, alias], [id]), owned(nodes, nodes.map(node => node.id)),
+    parser.analyzeFileStrict(filePath, source), parser.analyzeFileStrict(filePath, head),
+  );
+  const result = verify([{ ...canonical, name: 'edit?' }]);
+  expect(result.missing).toEqual([]);
+  expect(result.replacements).toEqual([{ oldId: alias.id, newId: id }]);
+  expect(verify([]).missing.map(entry => entry.status)).toEqual(['unknown', 'unknown']);
+  expect(verify([{ ...canonical, name: 'edit?' }], source + source).missing.length).toBe(2);
+});
+
+describe('Ruby deletion evidence', () => {
+  const filePath = 'app/item.rb';
+  const method = { filePath, type: 'function', name: 'gone', id: `function:${filePath}:Item.gone` };
+  const status = body => compareFileSymbols(graph([method]), graph([]),
+    parser.analyzeFileStrict(filePath, 'class Item\n  def gone; end\nend\n'),
+    parser.analyzeFileStrict(filePath, `class Item\n  def keep; end\n${body}\nend\n`)).missing[0].status;
+  it('confirms a deletion beside setters, operators and ordinary dynamic dispatch', () => {
+    expect(status('  def fee=(value); @fee = value; end\n  def ==(other); true; end')).toBe('deleted');
+    expect(status('  def a(k, v)\n    public_send(k)\n    other.send(k)\n    send "#{k}=", v\n    public_send("#{k}_was", v)\n    send(:keep, v)\n  end')).toBe('deleted');
+  });
+  it('keeps dispatch that may reach an installer or evaluator unresolved', () => {
+    for (const call of ['send(k, v)', 'public_send(k) { 1 }', 'send(:define_method, k) { 1 }', 'send("#{k}_method", :gone) { 1 }',
+      'send("class_#{k}", v)', 'send(*k)', 'send(k, &v)', 'instance_eval(k)']) {
+      expect(status(`  def a(k, v)\n    ${call}\n  end`), call).toBe('unknown');
+    }
   });
 });
