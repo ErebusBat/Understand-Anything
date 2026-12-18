@@ -68,7 +68,7 @@ function fileNode(path) {
     type: "file",
     name: path.split("/").pop(),
     filePath: path,
-    summary: "",
+    summary: path,
     tags: [],
     complexity: "simple",
   };
@@ -323,14 +323,14 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
       { target, type: 'depends_on', kind: 'association', reference: 'Account', line: 8 },
       { target, type: 'inherits', kind: 'superclass', reference: 'Account', line: 1 },
     ] });
-    const { assembled } = runMerge();
+    const { assembled } = runMerge([source, target]);
     expect(assembled.edges.map(edge => edge.type).sort()).toEqual(['depends_on', 'inherits']);
     for (const edge of assembled.edges) {
       expect(edge).toMatchObject({ source: `file:${source}`, target: `file:${target}`, direction: 'forward', recoveredFromDependencyMap: true });
       const validated = GraphEdgeSchema.parse(edge);
       expect(validated.description).toContain('Account');
       expect(validated.description).toContain('line');
-      expect(validated).not.toHaveProperty('recoveredFromDependencyMap');
+      expect(validated.recoveredFromDependencyMap).toBe(true);
     }
   });
 
@@ -342,7 +342,7 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
     seed({ [source]: [facts[0], facts[1], facts[0]] }, undefined, [
       { ...importsEdge(source, target), type: 'depends_on', weight: 0.8, description: 'Uses account.' },
     ], { [source]: [target] });
-    const { assembled, stderr } = runMerge();
+    const { assembled, stderr } = runMerge([source, target]);
     expect(stderr).toContain('Recovered 0 typed edges');
     expect(assembled.edges).toHaveLength(2);
     expect(assembled.edges.filter(edge => edge.type === 'imports')).toHaveLength(1);
@@ -356,7 +356,7 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
     expect(edge.description).toBe('Uses account.\nResolved dependency facts: association Account (line 8); constant Account (line 12).');
     // Running recovery over its own output neither duplicates evidence nor edges.
     writeFileSync(join(intermediateDir, 'batch-0.json'), JSON.stringify(assembled));
-    expect(runMerge().assembled).toEqual(assembled);
+    expect(runMerge([source, target]).assembled).toEqual(assembled);
   });
 
   it('is stable under shuffled map and fact ordering', () => {
@@ -367,9 +367,9 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
     ];
     const reverse = { target: source, type: 'depends_on', kind: 'constant' };
     seed({ [target]: [reverse], [source]: facts });
-    const first = runMerge().assembled;
+    const first = runMerge([source, target]).assembled;
     seed({ [source]: facts.slice().reverse(), [target]: [reverse] });
-    expect(runMerge().assembled).toEqual(first);
+    expect(runMerge([source, target]).assembled).toEqual(first);
   });
 
   it('preserves confirmed and inferred include sites on the same edge through graph queries', () => {
@@ -380,7 +380,7 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
     seed({ [source]: [inferred, confirmed, inferred] }, undefined, [
       { ...importsEdge(source, target), type: 'depends_on', description: oldDescription },
     ]);
-    const { assembled } = runMerge();
+    const { assembled } = runMerge([source, target]);
     const evidence = [
       { kind: 'include', reference, line: 3 },
       { kind: 'include', reference, line: 6, resolution: 'inferred' },
@@ -394,7 +394,9 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
       ...assembled, version: '1.0.0', layers: [], tour: [],
       project: { name: 'fixture', description: '', languages: ['ruby'], frameworks: ['rails'], analyzedAt: '', gitCommitHash: '' },
     });
-    const context = buildExplainContext(loadGraph(projectRoot), source);
+    const saved = loadGraph(projectRoot);
+    expect(saved.edges[0].recoveredFromDependencyMap).toBe(true);
+    const context = buildExplainContext(saved, source);
     expect(context.relevantEdges[0].dependencyEvidence).toEqual(evidence);
     expect(formatExplainPrompt(context)).toContain('inferred include Concerns::Account (line 6)');
   });
@@ -416,7 +418,7 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
         { target: source, type: 'imports', kind: 'constant' },
       ],
     }, [fileNode(source), { ...fileNode(target), id: `class:${target}:Account`, type: 'class' }]);
-    const { assembled, stderr } = runMerge();
+    const { assembled, stderr } = runMerge([source]);
     expect(assembled.edges).toEqual([]);
     expect(stderr).toContain('Skipped 1 dependencyMap source files');
     expect(stderr).toContain('Skipped 2 dependencyMap target facts');
@@ -426,7 +428,7 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
     const routes = 'config/routes.rb';
     seed({ [routes]: [{ target, type: 'routes', kind: 'route', reference: 'accounts#index', line: 2 }] },
       [wholeFileNode('config', routes), fileNode(target)]);
-    const { assembled } = runMerge();
+    const { assembled } = runMerge([routes, target]);
     expect(assembled.edges).toEqual([expect.objectContaining({
       source: `config:${routes}`, target: `file:${target}`, type: 'routes',
       description: 'Resolved dependency facts: route accounts#index (line 2).',
@@ -436,7 +438,7 @@ describe('merge-batch-graphs.py typed dependency recovery', () => {
   it('accepts empty maps and empty fact arrays', () => {
     for (const dependencyMap of [{}, { [source]: [], [target]: [] }]) {
       seed(dependencyMap);
-      expect(runMerge().assembled.edges).toEqual([]);
+      expect(runMerge([source, target]).assembled.edges).toEqual([]);
     }
   });
 });

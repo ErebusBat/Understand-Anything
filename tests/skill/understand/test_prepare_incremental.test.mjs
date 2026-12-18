@@ -474,6 +474,15 @@ describe('Rails incremental dependency refresh', { timeout: 30_000 }, () => {
   }
   const targets = (scan, source = consumer) => [...new Set(scan.dependencyMap[source].map(fact => fact.target))].sort();
 
+  // Supply only the changed file. Merge must reconstruct its dependencies from the scan.
+  function writeFileBatch(fixture, path) {
+    const { files } = fixture.read('incremental-symbol-baseline.json');
+    expect(files.map(file => file.filePath)).toEqual([path]);
+    const node = files[0].nodes.find(node => node.id === `file:${path}`);
+    expect(node).toBeDefined();
+    fixture.write('batch-1.json', { nodes: [node], edges: [] });
+  }
+
   it('refreshes an unchanged feature after a competing definition is added, matching a full extraction', () => {
     const feature = 'features/account.feature', steps = 'features/step_definitions/account.rb';
     const f = railsFixture({[feature]: 'Feature: Account\nScenario: Open\nGiven an account\n', [steps]: 'Given("an account") {}'});
@@ -604,14 +613,16 @@ describe('Rails incremental dependency refresh', { timeout: 30_000 }, () => {
     expect(retained.edges).not.toContainEqual(expect.objectContaining({ source: `file:${consumer}`, target: `file:${target}`, type: 'depends_on' }));
   });
 
-  it('uses the merge path for a changed Ruby method-body reference classified as cosmetic', () => {
+  it('reanalyzes a changed Ruby method body and replaces its dependency on publication', () => {
     const f = railsFixture();
     writeProjectFile(f.root, consumer, 'class Report\n  def call\n    Group.find(1)\n  end\nend\n');
     const head = commit(f.root, 'change reference');
     const { plan, scan } = prepare(f.root, f.baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
-    expect(plan.filesToReanalyze).toEqual([]);
+    expect(plan.filesToReanalyze).toEqual([consumer]);
+    expect(plan.contentFiles).toEqual([consumer]);
     expect(targets(scan)).toEqual(['app/models/group.rb']);
+    writeFileBatch(f, consumer);
     run(python, [mergeScript, f.root], f.root);
     run(process.execPath, [finalizeScript, f.root], f.root);
     const graph = JSON.parse(readFileSync(join(f.root, '.ua', 'knowledge-graph.json'), 'utf8'));
@@ -744,6 +755,8 @@ describe('Rails incremental dependency refresh', { timeout: 30_000 }, () => {
     expect(modern.scan.dependencyDiagnostics).toContainEqual(expect.objectContaining({
       path: concern, code: 'unsupported_constant_mapping',
     }));
+    expect(modern.plan.filesToReanalyze).toEqual(['Gemfile']);
+    writeFileBatch(f, 'Gemfile');
     run(python, [mergeScript, f.root], f.root);
     run(process.execPath, [finalizeScript, f.root], f.root);
     expect(readGraph().edges).not.toContainEqual(expect.objectContaining(pair));
@@ -927,7 +940,12 @@ describe('Rails incremental dependency refresh', { timeout: 30_000 }, () => {
     expect(first.scan.dependencyResolverVersion).toBe(RUBY_DEPENDENCY_RESOLVER_VERSION);
     expect(targets(first.scan)).toContain(target);
     expect(first.scan.dependencyDiagnostics).not.toContainEqual(baseline.dependencyDiagnostics[0]);
-    expect(second.plan).toEqual(first.plan);
+    const { runId: firstId, ...firstPlan } = first.plan;
+    const { runId: secondId, ...secondPlan } = second.plan;
+    expect(firstId).toEqual(expect.any(String));
+    expect(secondId).toEqual(expect.any(String));
+    expect(secondId).not.toBe(firstId);
+    expect(secondPlan).toEqual(firstPlan);
     expect(second.scan).toEqual(first.scan);
     expect(f.read('batch-existing.json')).toEqual(retained);
     expect(f.read('incremental-baseline.json').scan).toEqual(JSON.parse(JSON.stringify(baseline)));
@@ -955,11 +973,12 @@ describe('Rails incremental dependency refresh', { timeout: 30_000 }, () => {
     writeProjectFile(f.root, consumer, 'class Report\n  def call\n    Group.find(1)\n  end\nend\n');
     commit(f.root, 'abandoned Ruby edit');
     expect(targets(prepare(f.root, f.baseCommit).scan)).toEqual(['app/models/group.rb']);
-    git(f.root, ['reset', '--hard', f.baseCommit]);
+    git(f.root, ['switch', '--detach', f.baseCommit]);
     writeProjectFile(f.root, 'src/one.js', 'module.exports = 100;\n');
     commit(f.root, 'replacement non-Ruby edit');
     const { plan, scan } = prepare(f.root, f.baseCommit);
-    expect(plan.action).toBe('SKIP');
+    expect(plan.action).toBe('PARTIAL_UPDATE');
+    expect(plan.filesToReanalyze).toEqual(['src/one.js']);
     expect(plan.dependencyMapRefreshPaths).toEqual([]);
     expect(targets(scan)).toEqual([target]);
     expect(scan.dependencyDiagnostics).toContainEqual(untouchedDiagnostic);
@@ -984,20 +1003,25 @@ describe('Rails incremental dependency refresh', { timeout: 30_000 }, () => {
     writeProjectFile(f.root, consumer, 'class Report\n  def call\n    Group.find(1)\n  end\nend\n');
     const abandonedHead = commit(f.root, 'abandoned Ruby edit');
     prepare(f.root, f.baseCommit);
+    writeFileBatch(f, consumer);
     run(python, [mergeScript, f.root], f.root);
     const graphPath = join(f.root, '.ua', 'knowledge-graph.json');
     const published = JSON.parse(readFileSync(graphPath, 'utf8'));
     const assembled = f.read('assembled-graph.json');
+    expect(assembled.edges).toContainEqual(expect.objectContaining({
+      source: `file:${consumer}`, target: 'file:app/models/group.rb', type: 'depends_on',
+    }));
     // Simulate graph publication followed by failure before fingerprints/meta.
     writeFileSync(graphPath, JSON.stringify({ ...published, ...assembled,
       project: { ...published.project, gitCommitHash: abandonedHead } }));
-    git(f.root, ['reset', '--hard', f.baseCommit]);
+    git(f.root, ['switch', '--detach', f.baseCommit]);
     writeProjectFile(f.root, 'src/one.js', 'module.exports = 100;\n');
     commit(f.root, 'replacement non-Ruby edit');
     const { plan, scan } = prepare(f.root, f.baseCommit);
     expect(plan.action).toBe('PARTIAL_UPDATE');
-    expect(plan.filesToReanalyze).toEqual([]);
+    expect(plan.filesToReanalyze).toEqual(['src/one.js']);
     expect(targets(scan)).toEqual([target]);
+    writeFileBatch(f, 'src/one.js');
     run(python, [mergeScript, f.root], f.root);
     run(process.execPath, [finalizeScript, f.root], f.root);
     const restored = JSON.parse(readFileSync(graphPath, 'utf8'));

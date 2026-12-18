@@ -105,6 +105,18 @@ describe("schema validation", () => {
     expect(result.issues).toEqual([]);
   });
 
+  it("retains dependency evidence and its recovery marker when loading a graph", () => {
+    const edge = {
+      ...validGraph.edges[0],
+      type: "depends_on",
+      recoveredFromDependencyMap: true,
+      dependencyEvidence: [{ kind: "constant", reference: "Account", line: 3 }],
+    };
+    expect(validateGraph({ ...validGraph, edges: [edge] }).data?.edges).toEqual([edge]);
+    expect(GraphEdgeSchema.parse({ ...edge, recoveredFromDependencyMap: "true" }).recoveredFromDependencyMap)
+      .toBeUndefined();
+  });
+
   it("retains Ruby call sites and their recovery marker when loading a graph", () => {
     const edge = {
       ...validGraph.edges[0],

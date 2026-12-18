@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { completeFileBatches, fileNode, writeBatchManifest } from './file-batches.mjs';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -34,19 +35,36 @@ function extract(files, analysisPaths, mode = 'pragmatic') {
   execFileSync(process.execPath, [join(skills, 'extract-import-map.mjs'), join(root, 'input.json'), join(root, 'output.json')], {stdio: 'pipe'});
   return JSON.parse(readFileSync(join(root, 'output.json'), 'utf8'));
 }
-function readFileSyncSafe(path) { try { return readFileSync(path); } catch { return null; } }
-function merge(scan, files, retained) {
+const git = (...args) => execFileSync('git', args, {cwd: root, encoding: 'utf8', stdio: 'pipe'}).trim();
+function commit(message) {
+  git('add', '-A', '--', 'app', 'config', 'spec');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--no-gpg-sign', '-qm', message);
+  return git('rev-parse', 'HEAD');
+}
+// Full runs go through the shipped manifest/receipt contract; incremental runs
+// go through the shipped plan + symbol-baseline validation.
+function merge(scan, files, {failed = [], incremental} = {}) {
   const intermediate = '.understand-anything/intermediate/';
-  put(intermediate + 'scan-result.json', JSON.stringify(scan));
-  const existing = join(root, intermediate, 'batch-existing.json');
-  if (retained) put(intermediate + 'batch-existing.json', JSON.stringify(retained));
-  else if (readFileSyncSafe(existing)) unlinkSync(existing);
-  // Caller/callee really are in separate batches; both omitted function nodes
-  // are recovered from parser evidence after canonical batch assembly.
-  for (const [i, batch] of [[0, files.filter(f => f.path === caller)], [1, files.filter(f => f.path !== caller)]]) {
-    put(intermediate + `batch-${i}.json`, JSON.stringify({nodes: batch.map(f => ({id: `file:${f.path}`, type: 'file', name: f.path, filePath: f.path, summary: '', tags: [], complexity: 'simple'})), edges: []}));
+  rmSync(join(root, intermediate), {recursive: true, force: true});
+  put(intermediate + 'scan-result.json', JSON.stringify({...scan, files, totalFiles: files.length}));
+  if (incremental) {
+    const {retained, previousGraph, baseCommit, headCommit, filesToReanalyze, deletedFiles} = incremental;
+    put(intermediate + 'incremental-plan.json', JSON.stringify({action: 'PARTIAL_UPDATE', baseCommit, headCommit, filesToReanalyze, deletedFiles}));
+    put(intermediate + 'incremental-symbol-baseline.json', JSON.stringify({version: 1, baseCommit, headCommit, files: filesToReanalyze.map(filePath => {
+      const nodes = previousGraph.nodes.filter(n => n.filePath === filePath), ids = new Set(nodes.map(n => n.id));
+      return {filePath, sourceCommit: baseCommit, nodes, edges: previousGraph.edges.filter(e => ids.has(e.source) && ids.has(e.target))};
+    })}));
+    put(intermediate + 'batch-existing.json', JSON.stringify(retained));
+    const fresh = files.filter(f => filesToReanalyze.includes(f.path));
+    if (fresh.length) put(intermediate + 'batch-1.json', JSON.stringify({nodes: fresh.map(fileNode), edges: []}));
+  } else {
+    // Caller/callee really are in separate batches; both omitted function nodes
+    // are recovered from parser evidence after canonical batch assembly.
+    writeBatchManifest(join(root, intermediate), [files.filter(f => f.path === caller), files.filter(f => f.path !== caller)]);
+    completeFileBatches(root, failed.map(filePath => ({stage: 'file-analysis', filePath, message: 'analyzer failed'})));
   }
   execFileSync('python3', [join(skills, 'merge-batch-graphs.py'), root], {stdio: 'pipe'});
+  if (incremental) expect(JSON.parse(readFileSync(join(root, intermediate, 'incremental-symbol-report.json'), 'utf8'))).toMatchObject({ok: true, errors: [], unresolvedFiles: []});
   return JSON.parse(readFileSync(join(root, intermediate, 'assembled-graph.json'), 'utf8'));
 }
 
@@ -78,8 +96,9 @@ describe('Ruby method calls through the shipped pipeline', () => {
     expect(calls.some(e => e.target.includes('read_tiles'))).toBe(false);
     expect(graph.methodCallSummary).toMatchObject({crossFileEdges: 1, sameFileEdges: 1, resolvedMissingEndpointSites: 0});
     expect(again).toEqual(graph);
-    const missing = merge(scan, files.filter(f => f.path !== target));
-    expect(missing.methodCallSummary.resolvedMissingEndpointSites).toBeGreaterThan(0);
+    const missing = merge(scan, files, {failed: [target]});
+    expect(missing.methodCallSummary).toMatchObject({resolvedMissingEndpointSites: 4, crossFileEdges: 0, sameFileEdges: 0});
+    expect(missing.nodes.some(n => n.filePath === target)).toBe(false);
   });
 
   it('keeps ambiguous, shadowed, private and runtime selectors out of method edges', () => {
@@ -100,6 +119,8 @@ describe('Ruby method calls through the shipped pipeline', () => {
 
   it('refreshes unchanged callers for competing declarations, rename and deletion, agreeing with full extraction', () => {
     let files = setup(), previous = extract(files);
+    git('init', '-q', '-b', 'main');
+    let baseCommit = commit('baseline');
     let previousGraph = merge(previous, files);
     const competing = 'app/api/atelier/tile_catalog.rb';
     put(competing, 'module Atelier; class TileCatalog; def self.tiles_for_sheet(id); end; end; end');
@@ -112,6 +133,7 @@ describe('Ruby method calls through the shipped pipeline', () => {
       if (change === 'app/services/renamed_list.rb') {
         unlinkSync(join(root, change)); files = files.filter(f => f.path !== change);
       }
+      const headCommit = commit(`change ${change}`);
       const refresh = dependencyRefreshPaths({previousScan: previous, currentScan: {files}, graph: {}, changedPaths: [change], inventoryChanged: true});
       expect(refresh.paths).toContain(caller);
       const selective = extract(files, refresh.paths), full = extract(files);
@@ -122,7 +144,9 @@ describe('Ruby method calls through the shipped pipeline', () => {
       expect(pruneExistingGraph(old, new Set(), new Set(), new Set(refresh.paths)).edges).toEqual([]);
       const replaced = new Set([change, ...(change === target ? ['app/services/renamed_list.rb'] : [])]);
       const retained = pruneExistingGraph(previousGraph, replaced, new Set(), new Set(refresh.paths));
-      const incrementalGraph = merge({...full, ...incremental}, files, retained);
+      const filesToReanalyze = files.map(f => f.path).filter(path => replaced.has(path));
+      const deletedFiles = [...replaced].filter(path => !filesToReanalyze.includes(path));
+      const incrementalGraph = merge({...full, ...incremental}, files, {incremental: {retained, previousGraph, baseCommit, headCommit, filesToReanalyze, deletedFiles}});
       const fullGraph = merge(full, files);
       const deterministicCalls = graph => graph.edges.filter(edge => edge.recoveredFromMethodCallMap)
         .sort((a, b) => a.source.localeCompare(b.source) || a.target.localeCompare(b.target));
@@ -130,7 +154,7 @@ describe('Ruby method calls through the shipped pipeline', () => {
       const recoveredSymbols = graph => graph.nodes.filter(node => node.recoveredFromMethodCallMap)
         .map(node => node.id).sort();
       expect(recoveredSymbols(incrementalGraph)).toEqual(recoveredSymbols(fullGraph));
-      previousGraph = incrementalGraph;
+      previousGraph = incrementalGraph; baseCommit = headCommit;
       previous = {...full, files};
     }
   }, 30_000);

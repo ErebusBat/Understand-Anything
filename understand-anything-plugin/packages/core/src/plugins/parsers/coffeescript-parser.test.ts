@@ -3,7 +3,7 @@ import { PluginRegistry } from "../registry.js";
 import { registerAllParsers } from "./index.js";
 
 const registry = new PluginRegistry();
-registerAllParsers(registry);
+await registerAllParsers(registry);
 
 it("extracts CoffeeScript classes, methods and assigned functions on their original lines", () => {
   const source = [

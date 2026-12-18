@@ -75,6 +75,7 @@ export interface GraphEdge {
   type: EdgeType;
   direction: "forward" | "backward" | "bidirectional";
   description?: string;
+  recoveredFromDependencyMap?: true;
   recoveredFromMethodCallMap?: true;
   methodCallEvidence?: {
     path: string;

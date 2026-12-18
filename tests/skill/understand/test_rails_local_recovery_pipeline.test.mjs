@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { completeFileBatches, writeBatchManifest } from './file-batches.mjs';
 
 const scripts = resolve(dirname(fileURLToPath(import.meta.url)), '../../../understand-anything-plugin/skills/understand');
 let root;
@@ -53,14 +54,13 @@ it('preserves recovered local dependencies through selective extraction and grap
 
   const intermediate = join(root, '.ua/intermediate');
   mkdirSync(intermediate, {recursive: true});
-  writeFileSync(join(intermediate, 'scan-result.json'), JSON.stringify({files, ...full}));
-  // Model outputs intentionally omit relationships; the deterministic merge
-  // must recover cross-batch facts against actual inventory file endpoints.
-  for (const [index, paths] of [[caller, 'config/routes.rb'], Object.keys(sources).filter(p => p !== caller && p !== 'config/routes.rb')].entries()) {
-    writeFileSync(join(intermediate, `batch-${index}.json`), JSON.stringify({
-      nodes: paths.map(path => ({id: `file:${path}`, type: 'file', name: path.split('/').at(-1), filePath: path})), edges: [],
-    }));
-  }
+  writeFileSync(join(intermediate, 'scan-result.json'), JSON.stringify({...full, files, totalFiles: files.length}));
+  const consumers = new Set([caller, 'config/routes.rb']);
+  writeBatchManifest(intermediate, [
+    files.filter(file => consumers.has(file.path)),
+    files.filter(file => !consumers.has(file.path)),
+  ]);
+  completeFileBatches(root);
   run('python3', [join(scripts, 'merge-batch-graphs.py'), root]);
   const graphPath = join(intermediate, 'assembled-graph.json');
   const graph = read(graphPath);

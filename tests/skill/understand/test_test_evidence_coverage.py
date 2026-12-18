@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from tests.skill.understand.test_merge_batch_graphs import mbg, _file_node
+from tests.skill.understand.test_merge_batch_graphs import mbg, _file_node, record_expected_batch
 
 
 class StaticTestEvidenceTests(unittest.TestCase):
@@ -53,10 +53,15 @@ class StaticTestEvidenceTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             intermediate = Path(root) / '.ua' / 'intermediate'
             intermediate.mkdir(parents=True)
-            (intermediate / 'batch-0.json').write_text(json.dumps({'nodes': [_file_node(production), _file_node(spec)], 'edges': []}))
-            (intermediate / 'scan-result.json').write_text(json.dumps({'dependencyMap': {spec: [
+            nodes = [_file_node(production), _file_node(spec)]
+            (intermediate / 'batch-1.json').write_text(json.dumps({'nodes': nodes, 'edges': []}))
+            record_expected_batch(intermediate, 'batch-1.json', nodes)
+            scan_path = intermediate / 'scan-result.json'
+            scan = json.loads(scan_path.read_text())
+            scan['dependencyMap'] = {spec: [
                 {'target': production, 'type': 'depends_on', 'kind': 'rspec_subject', 'reference': 'Account', 'line': 3},
-            ]}}))
+            ]}
+            scan_path.write_text(json.dumps(scan))
             result = subprocess.run([sys.executable, mbg.__file__, root], text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('Static test associations', result.stderr)

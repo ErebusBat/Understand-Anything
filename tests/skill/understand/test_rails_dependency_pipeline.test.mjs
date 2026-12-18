@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { validateFullAnalysis } from '../../../understand-anything-plugin/skills/understand/full-analysis-contract.mjs';
+import { completeFileBatches, writeBatchManifest } from './file-batches.mjs';
 
 const scripts = resolve(dirname(fileURLToPath(import.meta.url)), '../../../understand-anything-plugin/skills/understand');
 const python = ['python3', 'python', 'py'].map(command => ({ command, prefix: command === 'py' ? ['-3'] : [] }))
@@ -65,7 +67,7 @@ describe('Rails dependencies through extraction, batching and deterministic merg
     writeFileSync(input, JSON.stringify({projectRoot: root, files}));
     run(process.execPath, [join(scripts, 'extract-import-map.mjs'), input, output]);
     const full = JSON.parse(readFileSync(output, 'utf-8'));
-    expect(full.failures).toEqual([expect.objectContaining({path: 'broken/spec/broken_spec.rb'})]);
+    expect(full.failures).toEqual([expect.objectContaining({path: 'broken/spec/broken_spec.rb', stage: 'ruby-file-parse'})]);
     expect(full.dependencyMap['broken/app/controllers/users_controller.rb']).toEqual([]);
     for (const prefix of ['orders/master/', 'reports/']) {
       expect(full.importMap[prefix + 'app/controllers/users_controller.rb']).toEqual([
@@ -87,12 +89,16 @@ describe('Rails dependencies through extraction, batching and deterministic merg
 
     const intermediate = join(root, '.ua/intermediate');
     mkdirSync(intermediate, {recursive: true});
-    writeFileSync(join(intermediate, 'scan-result.json'), JSON.stringify({files, ...full}));
-    writeFileSync(join(intermediate, 'batch-0.json'), JSON.stringify({
-      nodes: files.map(({path}) => ({id: `file:${path}`, type: 'file', name: path.split('/').at(-1), filePath: path})), edges: [],
-    }));
+    // The inventory scan succeeded. Report the Ruby parse error on the affected file.
+    const { failures, ...maps } = full;
+    const failedFiles = failures.map(({ path, message }) => ({ stage: 'structure', filePath: path, message }));
+    writeFileSync(join(intermediate, 'scan-result.json'), JSON.stringify({ ...maps, files, totalFiles: files.length, failures: [] }));
+    writeBatchManifest(intermediate, [files]);
+    completeFileBatches(root, failedFiles);
     run(python.command, [...python.prefix, join(scripts, 'merge-batch-graphs.py'), root]);
     const graph = JSON.parse(readFileSync(join(intermediate, 'assembled-graph.json'), 'utf-8'));
+    expect(validateFullAnalysis(root, graph).analysis).toMatchObject({ status: 'partial', failures: failedFiles });
+    expect(graph.nodes.some(node => node.filePath === 'broken/spec/broken_spec.rb')).toBe(false);
     for (const prefix of ['orders/master/', 'reports/']) {
       expect(graph.edges).toEqual(expect.arrayContaining([
         expect.objectContaining({source: `file:${prefix}app/controllers/users_controller.rb`, target: `file:${prefix}app/models/user.rb`, type: 'depends_on'}),
@@ -159,7 +165,7 @@ describe('Rails dependencies through extraction, batching and deterministic merg
 
     const intermediate = join(root, '.ua/intermediate');
     mkdirSync(intermediate, { recursive: true });
-    writeFileSync(join(intermediate, 'scan-result.json'), JSON.stringify({ files, ...extraction }));
+    writeFileSync(join(intermediate, 'scan-result.json'), JSON.stringify({ ...extraction, files, totalFiles: files.length }));
     run(process.execPath, [join(scripts, 'compute-batches.mjs'), root]);
     const batches = JSON.parse(readFileSync(join(intermediate, 'batches.json'), 'utf-8')).batches;
     const modelBatch = batches.find(batch => Object.hasOwn(batch.batchDependencyData, 'app/models/partner.rb'));
@@ -167,12 +173,7 @@ describe('Rails dependencies through extraction, batching and deterministic merg
     expect(modelBatch.batchImportData['app/models/partner.rb']).toEqual([]);
     // Simulate an analyzer that drops all relationships. Merge must restore them
     // from the deterministic scan, including facts between different batches.
-    for (const batch of batches) {
-      writeFileSync(join(intermediate, `batch-${batch.batchIndex}.json`), JSON.stringify({
-        nodes: batch.files.map(file => ({ id: `file:${file.path}`, type: 'file', name: file.path.split('/').at(-1), filePath: file.path, summary: '', tags: [], complexity: 'simple' })),
-        edges: [],
-      }));
-    }
+    completeFileBatches(root);
     expect(python, 'Python is required for the merge pipeline').toBeDefined();
     run(python.command, [...python.prefix, join(scripts, 'merge-batch-graphs.py'), root]);
     const mergedText = readFileSync(join(intermediate, 'assembled-graph.json'), 'utf-8');

@@ -447,6 +447,7 @@ export const GraphEdgeSchema = z.object({
   type: EdgeTypeSchema,
   direction: z.enum(["forward", "backward", "bidirectional"]),
   description: z.string().optional(),
+  recoveredFromDependencyMap: z.literal(true).optional().catch(undefined),
   recoveredFromMethodCallMap: z.literal(true).optional().catch(undefined),
   methodCallEvidence: z.array(z.object({
     path: z.string(),
