@@ -1943,7 +1943,7 @@ async function main() {
   let treeSitterReady = true;
   try {
     await runtime.prepare(analysisFiles.filter((file) => file.fileCategory === 'code'));
-    if (files.some(file => file.path.endsWith('.rb'))) {
+    if (files.some(file => file.language === 'ruby' || file.path.endsWith('.rb') || /(^|\/)Gemfile$/.test(file.path))) {
       tsPlugin = new TreeSitterPlugin(builtinLanguageConfigs.filter(c => c.id === 'ruby'));
       await tsPlugin.init();
     }
@@ -2053,7 +2053,7 @@ async function main() {
     // Analyze + resolve
     let resolved;
     try {
-      resolved = await resolutionCache.resolve(file, content, ctx, runtime.revision(file), async (ctx) => {
+      const computeImports = async (ctx) => {
         const resolvedSet = new Set(sprocketsSource ? sprockets.imports(path, content) : []);
         if (sprocketsSource) dependencyMap[path].push(...sprockets.templateDependencies(path, content));
 
@@ -2106,7 +2106,11 @@ async function main() {
             ? compareScalaPackageMembers(a, b)
             : comparePaths(a, b),
         );
-      });
+      };
+      // Ruby and asset resolution also emit facts that the import cache cannot replay.
+      resolved = file.language === 'ruby' || sprocketsSource
+        ? await computeImports(ctx)
+        : await resolutionCache.resolve(file, content, ctx, runtime.revision(file), computeImports);
     } catch (err) {
       failures.push({ path, stage: 'file-analyze', message: err.message });
       process.stderr.write(
